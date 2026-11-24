@@ -6,6 +6,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	kafkago "github.com/segmentio/kafka-go"
 
@@ -30,6 +31,15 @@ func NewProducer(brokerAddr, topic string) *Producer {
 			Addr:     kafkago.TCP(brokerAddr),
 			Topic:    topic,
 			Balancer: &kafkago.Hash{},
+			// kafka-go's default BatchTimeout is 1 second — fine when many
+			// messages arrive concurrently and share a batch, but Publish is
+			// called once per transaction from a sequential loop
+			// (SyncItemTransactions), so every single call would otherwise
+			// block for up to a full second waiting for its own solo batch
+			// to flush. Syncing a Sandbox item with a few hundred
+			// transactions turned "a few seconds" into several minutes
+			// before this was set.
+			BatchTimeout: 10 * time.Millisecond,
 		},
 	}
 }
