@@ -118,7 +118,7 @@ cd ingestion && go run .
 ```
 
 ```bash
-cd intelligence && ./venv/bin/uvicorn intelligence.main:app --port 8000 --reload
+intelligence/venv/bin/uvicorn intelligence.main:app --port 8000 --reload
 ```
 
 ```bash
