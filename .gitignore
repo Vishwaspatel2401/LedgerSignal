@@ -3,6 +3,7 @@ intelligence/.env
 __pycache__/
 *.pyc
 docs/my_understanding.md
+docs/project-plan.md
 docs/DesignPatterns.md
 docs/architecture.md
 docs/audit-log.md
