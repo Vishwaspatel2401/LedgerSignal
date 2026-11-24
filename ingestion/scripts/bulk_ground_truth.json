@@ -1,0 +1,366 @@
+{
+  "accounts": [
+    {
+      "label": "salaried-0",
+      "item_id": "go8JmdMDWRIm6p94gdP6cX8dWDgDwZclPv79X",
+      "submitted": 216,
+      "stored": 55,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-1",
+      "item_id": "g4krPbn9p7HEkKJLQW9zCX8nZyPwZbul9exPk",
+      "submitted": 220,
+      "stored": 54,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-2",
+      "item_id": "aD9w1GD79yhna6RMmLGDT9ZekG6d4gCRVPX9l",
+      "submitted": 227,
+      "stored": 55,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-3",
+      "item_id": "vvB9Wgp1LlH4lwakQzooSLk3xGanE7foJ6m7e",
+      "submitted": 190,
+      "stored": 44,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-4",
+      "item_id": "oVrQkPzWjgioA69rjJxyFQGvkqj8BrIX16aqm",
+      "submitted": 219,
+      "stored": 59,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-5",
+      "item_id": "nyVQwJ7zEQt48LdxkeEaUnWgk4PlmEi8gEJBx",
+      "submitted": 212,
+      "stored": 56,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-6",
+      "item_id": "5P5GJwp7JJinZQBlmMW5swXXxrEjoosxbqQJG",
+      "submitted": 210,
+      "stored": 51,
+      "anomalies": []
+    },
+    {
+      "label": "salaried-7",
+      "item_id": "VQNaJ9RLRyS75EeWDVDZca3wwNrBNbU6oG4gW",
+      "submitted": 201,
+      "stored": 43,
+      "anomalies": []
+    },
+    {
+      "label": "gig-0",
+      "item_id": "9B31W6bEzNIvAA93G18mSKokq8JNElClkX9Bk",
+      "submitted": 327,
+      "stored": 80,
+      "anomalies": []
+    },
+    {
+      "label": "gig-1",
+      "item_id": "xopxr9jqzBsroppwjAekF1brQzyRe6H9kdKgg",
+      "submitted": 344,
+      "stored": 84,
+      "anomalies": []
+    },
+    {
+      "label": "gig-2",
+      "item_id": "do5yeM7orgUlgNBjn4bPT3EGkZ51JPUPlLn98",
+      "submitted": 333,
+      "stored": 74,
+      "anomalies": []
+    },
+    {
+      "label": "gig-3",
+      "item_id": "AElWBA4VvAuZ9QnnxdGVhpb4PGnWPwFWMbQBP",
+      "submitted": 333,
+      "stored": 84,
+      "anomalies": []
+    },
+    {
+      "label": "gig-4",
+      "item_id": "qyNP5G5mxyUJBoMjwoJETkW8kb5b7GCJL4yxp",
+      "submitted": 320,
+      "stored": 79,
+      "anomalies": []
+    },
+    {
+      "label": "gig-5",
+      "item_id": "go8MWvnGVvt34Ja814XruX8wyo6MGDcl98Bkl",
+      "submitted": 333,
+      "stored": 74,
+      "anomalies": []
+    },
+    {
+      "label": "gig-6",
+      "item_id": "pV8RAjrvXPFzVv6Wvdz1cwoKA8glAVSDbAQ8a",
+      "submitted": 314,
+      "stored": 88,
+      "anomalies": []
+    },
+    {
+      "label": "gig-7",
+      "item_id": "8Nj6GeZ9w9hx6qkRV9KXUo5NWmkBoKFx536Er",
+      "submitted": 351,
+      "stored": 96,
+      "anomalies": []
+    },
+    {
+      "label": "mixed-0",
+      "item_id": "EZWMEm4vm7Uq9RmZGvPlFzvzV9oL5kij3V6KK",
+      "submitted": 355,
+      "stored": 85,
+      "anomalies": []
+    },
+    {
+      "label": "mixed-1",
+      "item_id": "Ga9oeznlAwHXXADBw4mmCpWPwyVyEgiWwV5Zp",
+      "submitted": 378,
+      "stored": 88,
+      "anomalies": []
+    },
+    {
+      "label": "mixed-2",
+      "item_id": "gVoM1eE4wVTeWKLbvXQ9uX8BzoEP9AFlPv7dN",
+      "submitted": 350,
+      "stored": 87,
+      "anomalies": []
+    },
+    {
+      "label": "mixed-3",
+      "item_id": "ggddxb7lGNSkRZRVW4ALcX83xeWWmetl98Bkd",
+      "submitted": 343,
+      "stored": 87,
+      "anomalies": []
+    },
+    {
+      "label": "mixed-4",
+      "item_id": "5qvR7vGrmvhnkjevgB84IwXVjxgGpBfxbqQj1",
+      "submitted": 342,
+      "stored": 86,
+      "anomalies": []
+    },
+    {
+      "label": "mixed-5",
+      "item_id": "oAQzvBblNGhbzRpkvz4rIQGEpJJqd5FXAqDwJ",
+      "submitted": 359,
+      "stored": 93,
+      "anomalies": []
+    },
+    {
+      "label": "anomaly-0",
+      "item_id": "3zB81PJLQ8hg1G1DPRjKt8L1LnoqJBcwXl6K9",
+      "submitted": 69,
+      "stored": 69,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-1",
+      "item_id": "58rxwD95kzUG4E3Rn5QpiwXN39j4JWTxbkorD",
+      "submitted": 60,
+      "stored": 60,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-2",
+      "item_id": "qdVNB4G9D4hJb9Kg7Q1ntkWZerV3VBFJBoQDd",
+      "submitted": 66,
+      "stored": 66,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-3",
+      "item_id": "8XDBRkjPKgtZN6PzWo1Bio53Rp7R1rtxgDAo1",
+      "submitted": 67,
+      "stored": 67,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-4",
+      "item_id": "pnAxKkGw8eSAmzBB3aAycwo459364KUDbAQ89",
+      "submitted": 61,
+      "stored": 61,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-5",
+      "item_id": "AzzLR9MEg9twQrmapnNkipxG5ddVQriWanx34",
+      "submitted": 62,
+      "stored": 62,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-6",
+      "item_id": "yxq6kpjRAvCWkALPAWRefLBRLMRgr8crM6mL6",
+      "submitted": 61,
+      "stored": 61,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    },
+    {
+      "label": "anomaly-7",
+      "item_id": "mkdGBGwWPqi7zRax8JpJCPwqelWRbEt79BbZL",
+      "submitted": 68,
+      "stored": 68,
+      "anomalies": [
+        {
+          "description": "LUXURY WATCH BOUTIQUE",
+          "date": "2026-08-14",
+          "amount": 1850.0,
+          "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+        },
+        {
+          "description": "DELTA AIR LINES",
+          "date": "2026-07-30",
+          "amount": 640.0,
+          "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+        },
+        {
+          "description": "6 transactions on 2026-08-29",
+          "date": "2026-08-29",
+          "amount": null,
+          "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+        }
+      ]
+    }
+  ]
+}

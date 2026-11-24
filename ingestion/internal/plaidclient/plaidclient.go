@@ -6,10 +6,20 @@ package plaidclient
 
 import (
 	"context" // context.Context carries request-scoped data (like cancellation signals) through calls
+	"encoding/json"
+	"net/http"
+	"time"
 
 	// This is Plaid's official Go SDK — a third-party dependency we `go get`-ed earlier.
 	"github.com/plaid/plaid-go/v46/plaid"
 )
+
+// plaidRequestTimeout caps how long any single call to Plaid is allowed to
+// take. Without this, the SDK's underlying http.Client has no timeout at
+// all — one slow or stuck Plaid response (seen in practice against Sandbox
+// when a custom test user's transaction list is large) hangs the calling
+// goroutine forever instead of returning an error the caller can retry.
+const plaidRequestTimeout = 30 * time.Second
 
 // NewClient builds and configures a Plaid API client, ready to make calls.
 // It takes the Client ID and Secret as plain arguments rather than reading env vars itself —
@@ -17,6 +27,7 @@ import (
 func NewClient(clientID, secret string) *plaid.APIClient {
 	// plaid.NewConfiguration() creates a blank configuration object we then customize below.
 	configuration := plaid.NewConfiguration()
+	configuration.HTTPClient = &http.Client{Timeout: plaidRequestTimeout}
 
 	// Plaid authenticates every request using these two HTTP headers.
 	// AddDefaultHeader means "attach this header to every request this client ever makes."
@@ -104,6 +115,68 @@ func CreateSandboxPublicToken(ctx context.Context, client *plaid.APIClient) (str
 				[]plaid.Products{plaid.PRODUCTS_TRANSACTIONS}, // which Plaid products to simulate
 			),
 		).Execute()
+	if err != nil {
+		return "", err
+	}
+	return resp.GetPublicToken(), nil
+}
+
+// CustomSandboxTransaction describes one transaction to seed into a Plaid
+// Sandbox custom test user's account. Field names/shapes mirror what Plaid's
+// Sandbox Custom Users feature expects in its JSON config — see
+// https://plaid.com/docs/sandbox/user-custom/.
+type CustomSandboxTransaction struct {
+	DateTransacted string `json:"date_transacted"` // YYYY-MM-DD
+	DatePosted     string `json:"date_posted"`     // YYYY-MM-DD
+	// Plaid's sign convention: positive = money leaving the account (a debit),
+	// negative = money coming in (a credit/deposit) — so a salary or gig
+	// payment should be passed as a negative amount.
+	Amount      float64 `json:"amount"`
+	Description string  `json:"description"` // raw merchant/description text
+}
+
+// CreateCustomSandboxPublicToken is CreateSandboxPublicToken's sibling for
+// when the built-in `user_good` test user's fixed, unvarying transaction set
+// isn't enough — e.g. testing salary/gig-income detection, which no default
+// Sandbox user has any examples of. It seeds a single custom checking account
+// with exactly the transactions passed in, via Plaid's Sandbox Custom Users
+// feature (override_username: "user_custom" plus a JSON-stringified account
+// config passed as override_password). Unlike hand-written synthetic eval
+// data, this flows through the real Plaid API and the real ingestion
+// pipeline behind it.
+func CreateCustomSandboxPublicToken(ctx context.Context, client *plaid.APIClient, startingBalance float64, transactions []CustomSandboxTransaction) (string, error) {
+	config := map[string]any{
+		"override_accounts": []map[string]any{
+			{
+				"type":             "depository",
+				"subtype":          "checking",
+				"starting_balance": startingBalance,
+				"meta": map[string]any{
+					"name": "Custom Checking",
+				},
+				"transactions": transactions,
+			},
+		},
+	}
+
+	configJSON, err := json.Marshal(config)
+	if err != nil {
+		return "", err
+	}
+
+	options := plaid.NewSandboxPublicTokenCreateRequestOptions()
+	options.SetOverrideUsername("user_custom")
+	options.SetOverridePassword(string(configJSON))
+
+	request := plaid.NewSandboxPublicTokenCreateRequest(
+		"ins_109508",
+		[]plaid.Products{plaid.PRODUCTS_TRANSACTIONS},
+	)
+	request.SetOptions(*options)
+
+	resp, _, err := client.PlaidApi.SandboxPublicTokenCreate(ctx).
+		SandboxPublicTokenCreateRequest(*request).
+		Execute()
 	if err != nil {
 		return "", err
 	}

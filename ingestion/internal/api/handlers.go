@@ -230,6 +230,62 @@ func (s *Server) HandleSandboxLink(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// HandleCustomSandboxLink is HandleSandboxLink's sibling for when the fixed
+// `user_good` Sandbox dataset isn't enough — e.g. testing salary/gig-income
+// detection, which the default Sandbox user has no examples of at all. The
+// caller supplies the exact transactions to seed (real merchant names,
+// amounts, dates); those flow through the real Plaid API and the same
+// exchange/encrypt/store path as every other linked item, unlike hand-written
+// synthetic eval data which never touches Plaid or this pipeline.
+func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	var body struct {
+		StartingBalance float64                                `json:"starting_balance"`
+		Transactions    []plaidclient.CustomSandboxTransaction `json:"transactions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	if len(body.Transactions) == 0 {
+		http.Error(w, "transactions must not be empty", http.StatusBadRequest)
+		return
+	}
+
+	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(ctx, s.Plaid, body.StartingBalance, body.Transactions)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	// From here down, identical to HandleSandboxLink — same exchange, same
+	// encryption, same storage call.
+	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
+	if err != nil {
+		http.Error(w, "encryption failed", http.StatusInternalServerError)
+		return
+	}
+
+	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
+		http.Error(w, "failed to store item", http.StatusInternalServerError)
+		return
+	}
+	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "custom_sandbox_shortcut"})
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{
+		"item_id": itemID,
+		"status":  "linked",
+	})
+}
+
 // HandleSyncTransactions pulls transactions for a given item_id from Plaid,
 // normalizes each one, and stores it.
 func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) {

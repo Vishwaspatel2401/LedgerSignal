@@ -1,0 +1,27 @@
+{
+  "personas": {
+    "salaried": "3gRBnrwxyBCmAaVZBmyxu3NENymlyRuwQ7X9B",
+    "gig": "BXPENWDoVbfQxPLjVylatBZbdN1LmMF7X9a3N",
+    "anomaly": "WNApM7Q8DrtQ3NVQVqPgiRXJgQ13pGFWe87Jg"
+  },
+  "anomalies": [
+    {
+      "description": "LUXURY WATCH BOUTIQUE",
+      "date": "2026-08-14",
+      "amount": 1850.0,
+      "expected": "amount ~15-20x the account's typical spend -> should trip LARGE_AMOUNT_HIGH"
+    },
+    {
+      "description": "DELTA AIR LINES",
+      "date": "2026-07-30",
+      "amount": 640.0,
+      "expected": "account's first-ever travel purchase -> should trip NEW_CATEGORY"
+    },
+    {
+      "description": "6 transactions on 2026-08-29",
+      "date": "2026-08-29",
+      "amount": null,
+      "expected": "6 transactions on 2026-08-29 -> should trip VELOCITY (threshold is 5/day)"
+    }
+  ]
+}

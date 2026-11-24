@@ -141,6 +141,7 @@ func main() {
 	r.Post("/link/token", srv.HandleCreateLinkToken)
 	r.Post("/link/exchange", srv.HandleExchangePublicToken)
 	r.Post("/dev/sandbox-link", srv.HandleSandboxLink)
+	r.Post("/dev/sandbox-link/custom", srv.HandleCustomSandboxLink)
 	r.Post("/dev/sync-transactions", srv.HandleSyncTransactions)
 	// r.With(...) scopes the rate limiter to just this one route — every
 	// other handler is untouched, since none of them are reachable by
