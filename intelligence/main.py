@@ -12,8 +12,10 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from . import queries
 from .consumer import consume_forever
 from .db import SessionLocal
 from .nl_query import answer_question
@@ -38,10 +40,48 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="LedgerSignal Intelligence Service", lifespan=lifespan)
 
+# The dashboard (Vite dev server, a different origin/port) needs to call
+# this API directly from the browser — local-dev-only, so allowing every
+# origin is fine here; a real deployment would name the actual frontend
+# origin instead of "*".
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/transactions")
+async def list_transactions(limit: int = 50):
+    def _run():
+        with SessionLocal() as session:
+            return queries.list_recent_transactions(session, limit)
+
+    return await asyncio.to_thread(_run)
+
+
+@app.get("/accounts")
+async def list_accounts():
+    def _run():
+        with SessionLocal() as session:
+            return queries.list_accounts(session)
+
+    return await asyncio.to_thread(_run)
+
+
+@app.get("/summary")
+async def summary():
+    def _run():
+        with SessionLocal() as session:
+            return queries.get_summary_stats(session)
+
+    return await asyncio.to_thread(_run)
 
 
 class QueryRequest(BaseModel):

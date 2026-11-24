@@ -8,12 +8,27 @@ Every function takes an already-open `session` rather than opening its own —
 same reasoning as risk_engine.score_transaction: keeps these testable without
 a real database, and lets callers control the session's lifetime.
 """
-from datetime import date
+import re
+from datetime import date, timedelta
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .models import RiskSignal, Transaction
+from .models import Item, RiskSignal, Transaction
+
+# Pulls the "3.4x" back out of risk_engine's own reason string ("Amount is
+# 3.4x this account's average transaction size") rather than storing the
+# raw ratio as a separate column — the dashboard's risk-scatter view wants
+# it, but it's derived data, not something the schema needs to carry.
+_RATIO_PATTERN = re.compile(r"(\d+\.?\d*)x")
+
+
+def _extract_ratio(reasons: list[str]) -> float | None:
+    for reason in reasons or []:
+        match = _RATIO_PATTERN.search(reason)
+        if match:
+            return float(match.group(1))
+    return None
 
 
 def get_transaction_risk_summary(session: Session, plaid_transaction_id: str) -> dict | None:
@@ -90,3 +105,84 @@ def get_flagged_transactions(
         }
         for rs, txn in rows
     ]
+
+
+def list_recent_transactions(session: Session, limit: int = 50) -> list[dict]:
+    """Every recent transaction, LEFT JOINed with its risk signal — unlike
+    get_flagged_transactions, this includes LOW-risk and not-yet-scored rows
+    too, since a dashboard feed needs to show everything, not just what was
+    flagged."""
+    rows = (
+        session.query(Transaction, RiskSignal)
+        .outerjoin(RiskSignal, RiskSignal.plaid_transaction_id == Transaction.plaid_transaction_id)
+        .order_by(Transaction.transaction_date.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return [
+        {
+            "plaid_transaction_id": txn.plaid_transaction_id,
+            "merchant_name": txn.merchant_name,
+            "amount": float(txn.amount),
+            "category": txn.category,
+            "transaction_date": str(txn.transaction_date),
+            "risk_level": rs.risk_level if rs else None,
+            "risk_score": float(rs.risk_score) if rs else None,
+            "risk_summary": rs.risk_summary if rs else None,
+            "ratio_to_average": _extract_ratio(rs.reasons) if rs else None,
+        }
+        for txn, rs in rows
+    ]
+
+
+def list_accounts(session: Session) -> list[dict]:
+    """Every linked account, with a transaction count — enough for an
+    Accounts view without exposing anything about the encrypted token
+    itself (Item has no column for it at all)."""
+    rows = (
+        session.query(Item, func.count(Transaction.id))
+        .outerjoin(Transaction, Transaction.item_id == Item.item_id)
+        .group_by(Item.id)
+        .order_by(Item.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "item_id": item.item_id,
+            "created_at": item.created_at.isoformat(),
+            "transaction_count": count,
+        }
+        for item, count in rows
+    ]
+
+
+def get_summary_stats(session: Session) -> dict:
+    """The three numbers the Overview stat cards need, computed directly
+    rather than the frontend re-deriving them from a full transaction list."""
+    account_count = session.query(func.count(Item.id)).scalar() or 0
+
+    seven_days_ago = date.today() - timedelta(days=7)
+    flagged_7d = (
+        session.query(RiskSignal.risk_level, func.count(RiskSignal.id))
+        .filter(RiskSignal.created_at >= seven_days_ago, RiskSignal.risk_level.in_(["MEDIUM", "HIGH"]))
+        .group_by(RiskSignal.risk_level)
+        .all()
+    )
+    flagged_by_level = {level: count for level, count in flagged_7d}
+
+    thirty_days_ago = date.today() - timedelta(days=30)
+    # Plaid convention: positive amount = money OUT of the account — summing
+    # only positive amounts is "spend," not net cash flow.
+    spend_30d = (
+        session.query(func.sum(Transaction.amount))
+        .filter(Transaction.transaction_date >= thirty_days_ago, Transaction.amount > 0)
+        .scalar()
+    )
+
+    return {
+        "account_count": account_count,
+        "flagged_medium_7d": flagged_by_level.get("MEDIUM", 0),
+        "flagged_high_7d": flagged_by_level.get("HIGH", 0),
+        "spend_30d": float(spend_30d or 0),
+    }

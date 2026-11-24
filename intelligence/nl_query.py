@@ -29,7 +29,9 @@ MAX_TOOL_ROUNDS = 5  # a safety cap — never loop forever if Claude keeps askin
 SYSTEM_PROMPT = """You answer questions about LedgerSignal's transaction and risk data.
 You can only know what the tools tell you — never guess a transaction ID, category name,
 or dollar amount. If a tool returns no data, say so plainly instead of inventing an answer.
-Keep answers short and in plain English, not JSON."""
+Keep answers short and in plain English, not JSON. Plain text only — no markdown
+formatting (no **bold**, no bullet lists, no headers); this renders in a plain chat bubble
+that doesn't parse markdown."""
 
 TOOLS = [
     {

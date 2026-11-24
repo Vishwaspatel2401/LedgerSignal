@@ -12,6 +12,19 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from .db import Base
 
 
+class Item(Base):
+    """Read-only mapping onto the table Go's storage package owns writes to
+    (SaveItem). Never maps access_token_encrypted — nothing on the Python
+    side has any reason to touch the encrypted token at all, so it's simply
+    not a column here; the ORM can't leak a field it was never told about."""
+
+    __tablename__ = "items"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    item_id = Column(String, unique=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class Transaction(Base):
     """Read-mostly mapping onto the table Go's `storage` package owns writes
     to. The risk engine queries this for historical context (an account's
