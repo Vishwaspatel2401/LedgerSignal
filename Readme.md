@@ -274,6 +274,21 @@ cd dashboard && npm run lint && npm run build
 | Redis caching layer | Planned, not built |
 | Oracle Cloud deployment | Not started |
 
+## Roadmap
+
+Correctness comes first, then new features, and every new feature ships with a measurement.
+
+**Phase 1: correctness**
+- Event schema v2: decimal-string amounts, currency, `added`/`modified`/`removed` event types, and pending-to-posted linking. One JSON Schema checked by contract tests on both the Go and Python sides.
+- Correct `/transactions/sync`: a stored cursor, full pagination, handling of modified and removed transactions, and a restart on mutation during pagination.
+- A dead-letter topic for messages that fail processing, manual offset commits, and a replay command.
+
+**Planned after Phase 1**
+- **Cash-flow forecasting and an underwriting summary.** Answers "is this account financially healthy?" alongside "is this transaction risky?". Covers recurring income and bill detection, income stability, and a P10/P50/P90 balance projection that flags a likely shortfall. The underwriting summary gives plain-English reasons rather than a credit-style score. Forecasts are backtested against held-out history.
+- **A merchant-name cache.** A messy bank string such as `POS SQ *BLUE BOTTLE` is cleaned up once and stored in Postgres, so the same string is never sent to Claude twice. Reports the cache hit rate and the API calls saved.
+- **A cross-item linking velocity rule.** Flags bursts of new bank connections, for example several items linked within 24 hours, which is a common early sign of account-takeover or synthetic-identity fraud. It's one more rule in the risk engine, built on the existing `items.created_at` column, with tests for both the firing and non-firing cases.
+- **Latency benchmarks.** k6 load tests against the ingestion service, with p50/p95/p99 latency reported for webhook handling and end-to-end scoring.
+
 ## Further reading
 
 `docs/write-up.md` is the build write-up: the architectural decisions, the real bugs, and
