@@ -1,9 +1,9 @@
 """The Risk Signal Engine — rule-based transaction risk scoring (README's
 "smaller analog to Plaid's Signal product").
 
-Design note: NormalizedTransactionEvent only carries account_id,
-plaid_transaction_id, the raw payload, amount, and a timestamp — it doesn't
-carry merchant_name/category directly. Rather than re-deriving those from
+Design note: NormalizedTransactionEvent carries account_id,
+plaid_transaction_id, amount, currency, pending status, event_type and the
+raw payload — but not merchant_name/category directly. Rather than re-deriving those from
 raw_payload (duplicating Go's normalization logic in a second language), this
 engine looks the transaction back up in the `transactions` table by
 plaid_transaction_id, which is guaranteed to already exist there — Go's
@@ -22,8 +22,8 @@ from .schemas import NormalizedTransactionEvent
 
 # Thresholds — deliberately simple, named constants rather than magic numbers
 # scattered through the rules below, so tuning them later is a one-line change.
-LARGE_AMOUNT_HIGH_RATIO = 5.0   # amount is >= 5x the account's average -> high-weight flag
-LARGE_AMOUNT_MEDIUM_RATIO = 3.0  # amount is >= 3x the account's average -> medium-weight flag
+LARGE_AMOUNT_HIGH_RATIO = Decimal("5")  # amount is >= 5x the account's average -> high-weight flag
+LARGE_AMOUNT_MEDIUM_RATIO = Decimal("3")  # amount is >= 3x the account's average -> medium-weight flag
 VELOCITY_THRESHOLD = 5           # this many same-day transactions -> flag
 
 SCORE_LARGE_AMOUNT_HIGH = 40
@@ -60,7 +60,7 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
             f"no transactions row found for plaid_transaction_id={event.plaid_transaction_id}"
         )
 
-    amount = abs(float(event.normalized_amount))
+    amount = abs(event.amount)
 
     # Rule 1: is this amount unusually large for THIS account specifically,
     # not against some global threshold? A $2,000 transaction is normal for
@@ -73,8 +73,8 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
         )
         .scalar()
     )
-    if avg_amount and float(avg_amount) > 0:
-        ratio = amount / float(avg_amount)
+    if avg_amount and avg_amount > 0:
+        ratio = amount / avg_amount
         if ratio >= LARGE_AMOUNT_HIGH_RATIO:
             score += SCORE_LARGE_AMOUNT_HIGH
             reasons.append(f"Amount is {ratio:.1f}x this account's average transaction size")

@@ -168,22 +168,32 @@ Claude never sees or writes SQL directly.
 
 ## Event schema
 
-One message per transaction, keyed by `account_id` so a single account's events always land
-on the same partition and stay ordered.
+One message per transaction change, keyed by `account_id` so a single account's events
+always land on the same partition and stay ordered.
 
 ```json
 {
+  "schema_version": 2,
+  "event_type": "added",
   "account_id": "string",
   "plaid_transaction_id": "string",
-  "raw_payload": {},
-  "normalized_amount": 0.0,
-  "timestamp": "RFC3339"
+  "amount": "42.10",
+  "currency": "USD",
+  "pending": false,
+  "pending_transaction_id": null,
+  "timestamp": "RFC3339",
+  "raw_payload": {}
 }
 ```
 
-Defined in `ingestion/internal/events/events.go` and mirrored by hand in
-`intelligence/schemas.py`. There is no schema registry or codegen step, so a field change on
-one side will not warn you that the other is out of sync.
+- `amount` is a two-decimal string, never a float. Positive means money out, following Plaid's convention.
+- `event_type` is the `/transactions/sync` list the change came from. Only `added` is published today; `modified` and `removed` arrive with the sync rewrite.
+- `pending_transaction_id` links a posted transaction to the pending one it replaces.
+
+The contract is `schemas/normalized_transaction_event.v2.json`. Go (`internal/events`) and
+Python (`intelligence/schemas.py`) each have contract tests that check their model against
+that schema and a shared fixture, so a field change on one side fails a test instead of
+silently breaking the other.
 
 ## Data model
 
@@ -258,6 +268,10 @@ accept and reject, storage, the Plaid client, and the Kafka producer.
 
 ```bash
 cd dashboard && npm run lint && npm run build
+```
+
+```bash
+intelligence/venv/bin/python -m pytest intelligence/tests
 ```
 
 ## Status

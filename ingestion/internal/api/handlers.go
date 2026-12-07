@@ -109,12 +109,31 @@ func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Produc
 		return err
 	}
 
+	// Plaid's Go SDK gives us a float64. Convert it to an exact two-decimal
+	// string once, here, so nothing downstream ever does float maths on money.
+	amount := decimal.NewFromFloat(txn.GetAmount()).StringFixed(2)
+
+	currency := txn.GetIsoCurrencyCode()
+	if currency == "" {
+		currency = txn.GetUnofficialCurrencyCode()
+	}
+
+	var pendingID *string
+	if id := txn.GetPendingTransactionId(); id != "" {
+		pendingID = &id
+	}
+
 	event := events.NormalizedTransactionEvent{
-		AccountID:          txn.GetAccountId(),
-		PlaidTransactionID: txn.GetTransactionId(),
-		RawPayload:         rawPayload,
-		NormalizedAmount:   txn.GetAmount(),
-		Timestamp:          transactionDate,
+		SchemaVersion:        2,
+		EventType:            events.EventTypeAdded, // modified/removed come in Step 2
+		AccountID:            txn.GetAccountId(),
+		PlaidTransactionID:   txn.GetTransactionId(),
+		Amount:               amount,
+		Currency:             currency,
+		Pending:              txn.GetPending(),
+		PendingTransactionID: pendingID,
+		Timestamp:            transactionDate,
+		RawPayload:           rawPayload,
 	}
 
 	return producer.Publish(ctx, event)

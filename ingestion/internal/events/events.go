@@ -17,9 +17,20 @@ import (
 // struct fields in CamelCase instead, which Python would then have to
 // special-case around.
 type NormalizedTransactionEvent struct {
-	AccountID          string          `json:"account_id"`
-	PlaidTransactionID string          `json:"plaid_transaction_id"`
-	RawPayload         json.RawMessage `json:"raw_payload"`
-	NormalizedAmount   float64         `json:"normalized_amount"`
-	Timestamp          time.Time       `json:"timestamp"`
+	SchemaVersion        int             `json:"schema_version"`
+	EventType            string          `json:"event_type"`
+	AccountID            string          `json:"account_id"`
+	PlaidTransactionID   string          `json:"plaid_transaction_id"`
+	Amount               string          `json:"amount"`
+	Currency             string          `json:"currency"`
+	Pending              bool            `json:"pending"`
+	PendingTransactionID *string         `json:"pending_transaction_id"`
+	Timestamp            time.Time       `json:"timestamp"`
+	RawPayload           json.RawMessage `json:"raw_payload"`
 }
+
+const (
+	EventTypeAdded    = "added"
+	EventTypeModified = "modified"
+	EventTypeRemoved  = "removed"
+)
