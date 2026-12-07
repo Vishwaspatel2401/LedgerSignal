@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/plaid/plaid-go/v46/plaid"
 
+	"github.com/shopspring/decimal"
 	"ledgersignal/ingestion/internal/audit"
 	"ledgersignal/ingestion/internal/crypto"
 	"ledgersignal/ingestion/internal/events"

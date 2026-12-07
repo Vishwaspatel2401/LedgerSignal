@@ -50,7 +50,7 @@ func TestPublish_RoundTrips(t *testing.T) {
 		AccountID:          "test-account-1",
 		PlaidTransactionID: uniqueID,
 		RawPayload:         json.RawMessage(`{"note":"integration test fixture"}`),
-		NormalizedAmount:   12.34,
+		Amount:             "12.34",
 		Timestamp:          time.Now().UTC().Truncate(time.Second),
 	}
 
@@ -69,8 +69,8 @@ func TestPublish_RoundTrips(t *testing.T) {
 	if found.AccountID != event.AccountID {
 		t.Errorf("expected account_id %q, got %q", event.AccountID, found.AccountID)
 	}
-	if found.NormalizedAmount != event.NormalizedAmount {
-		t.Errorf("expected normalized_amount %v, got %v", event.NormalizedAmount, found.NormalizedAmount)
+	if found.Amount != event.Amount {
+		t.Errorf("expected amount %q, got %q", event.Amount, found.Amount)
 	}
 }
 
@@ -93,7 +93,7 @@ func TestPublish_SameAccountAlwaysSamePartition(t *testing.T) {
 			AccountID:          accountID,
 			PlaidTransactionID: fmt.Sprintf("%s-txn-%d", accountID, i),
 			RawPayload:         json.RawMessage(`{}`),
-			NormalizedAmount:   1.00,
+			Amount:             "1.00",
 			Timestamp:          time.Now().UTC(),
 		}
 		if err := producer.Publish(ctx, event); err != nil {
