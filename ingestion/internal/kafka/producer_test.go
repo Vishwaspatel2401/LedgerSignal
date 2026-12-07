@@ -3,8 +3,11 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,18 +21,52 @@ const (
 	testTopic      = "kafka-producer-test"
 )
 
-// requireBroker skips the test (rather than failing it) if Redpanda isn't
-// reachable — this is a real integration test against a live broker, not a
-// hermetic unit test, so it needs the environment this project's docker-compose
-// sets up. Skipping cleanly means it doesn't break CI/environments without
-// Docker running, while still running for real whenever Redpanda is up.
+// requireBroker makes sure Redpanda is reachable and the test topic exists.
+// On a laptop without Docker running it skips, so `go test ./...` still works.
+// In CI (GitHub sets CI=true) a missing broker is a failure instead: a skipped
+// test in CI would show green while testing nothing.
 func requireBroker(t *testing.T) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", testBrokerAddr, 2*time.Second)
 	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("Redpanda not reachable at %s in CI: %v", testBrokerAddr, err)
+		}
 		t.Skipf("skipping: Redpanda not reachable at %s (%v) — start it with `docker compose up -d redpanda`", testBrokerAddr, err)
 	}
 	conn.Close()
+	ensureTopic(t)
+}
+
+// ensureTopic creates the test topic with 3 partitions if it doesn't exist,
+// so the tests never depend on someone having run `rpk topic create` by hand.
+// Topics are created through the cluster's controller broker.
+func ensureTopic(t *testing.T) {
+	t.Helper()
+	conn, err := kafkago.Dial("tcp", testBrokerAddr)
+	if err != nil {
+		t.Fatalf("dial broker: %v", err)
+	}
+	defer conn.Close()
+
+	controller, err := conn.Controller()
+	if err != nil {
+		t.Fatalf("find controller: %v", err)
+	}
+	ctrl, err := kafkago.Dial("tcp", net.JoinHostPort(controller.Host, strconv.Itoa(controller.Port)))
+	if err != nil {
+		t.Fatalf("dial controller: %v", err)
+	}
+	defer ctrl.Close()
+
+	err = ctrl.CreateTopics(kafkago.TopicConfig{
+		Topic:             testTopic,
+		NumPartitions:     3,
+		ReplicationFactor: 1,
+	})
+	if err != nil && !errors.Is(err, kafkago.TopicAlreadyExists) {
+		t.Fatalf("create topic %s: %v", testTopic, err)
+	}
 }
 
 // TestPublish_RoundTrips publishes a real event to the real (Dockerized)
