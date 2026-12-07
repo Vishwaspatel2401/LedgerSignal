@@ -1,8 +1,7 @@
-// Package events defines the event schema published to Kafka — the actual
-// "contract" between the Go ingestion service and the future Python
-// intelligence service. Unlike our internal structs, this one gets serialized
-// to JSON and read by a completely different program, so field names and
-// types need to stay stable and unambiguous, not just convenient for Go.
+// Package events defines the event published to Kafka: the contract between
+// the Go ingestion service and the Python intelligence service. The source of
+// truth is schemas/normalized_transaction_event.v2.json; events_test.go fails
+// if this struct drifts from it.
 package events
 
 import (

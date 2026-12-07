@@ -19,6 +19,9 @@ jobs:
         with:
           go-version-file: ingestion/go.mod
           cache-dependency-path: ingestion/go.sum
+      - name: Start Redpanda
+        working-directory: .
+        run: docker compose up -d --wait redpanda
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -32,7 +35,7 @@ jobs:
       - name: Build
         run: go build ./...
       - name: Test
-        run: go test -race ./...
+        run: go test -race -v ./...
 
   python:
     name: Python (intelligence)
