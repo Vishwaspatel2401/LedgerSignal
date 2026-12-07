@@ -1,0 +1,15 @@
+{
+    "schema_version": 2,
+    "event_type": "added",
+    "account_id": "acc_test_001",
+    "plaid_transaction_id": "txn_test_0042",
+    "amount": "42.10",
+    "currency": "USD",
+    "pending": false,
+    "pending_transaction_id": "txn_test_0041",
+    "timestamp": "2026-12-01T00:00:00Z",
+    "raw_payload": {
+      "name": "BLUE BOTTLE COFFEE",
+      "amount": 42.1
+    }
+  }

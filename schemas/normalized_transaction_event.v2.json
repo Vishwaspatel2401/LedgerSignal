@@ -1,0 +1,64 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "normalized_transaction_event.v2.json",
+    "title": "NormalizedTransactionEvent",
+    "description": "One message per Plaid transaction change, published by the Go ingestion service and consumed by the Python intelligence service. Keyed by account_id.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "event_type",
+      "account_id",
+      "plaid_transaction_id",
+      "amount",
+      "currency",
+      "pending",
+      "pending_transaction_id",
+      "timestamp",
+      "raw_payload"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": 2
+      },
+      "event_type": {
+        "type": "string",
+        "enum": ["added", "modified", "removed"],
+        "description": "Which /transactions/sync list this transaction came from."
+      },
+      "account_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "plaid_transaction_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "amount": {
+        "type": "string",
+        "pattern": "^-?\\d+\\.\\d{2}$",
+        "description": "Exact decimal with two places, as a string (never a float). Plaid convention: positive = money out, negative = money in."
+      },
+      "currency": {
+        "type": "string",
+        "minLength": 1,
+        "description": "iso_currency_code, or unofficial_currency_code when the ISO code is null."
+      },
+      "pending": {
+        "type": "boolean"
+      },
+      "pending_transaction_id": {
+        "type": ["string", "null"],
+        "description": "For a posted transaction, the ID of the pending transaction it replaces. Null otherwise."
+      },
+      "timestamp": {
+        "type": "string",
+        "format": "date-time",
+        "description": "When the transaction happened (its date), not when the event was published."
+      },
+      "raw_payload": {
+        "type": "object",
+        "description": "The original Plaid transaction, untouched."
+      }
+    }
+  }

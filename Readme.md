@@ -168,22 +168,32 @@ Claude never sees or writes SQL directly.
 
 ## Event schema
 
-One message per transaction, keyed by `account_id` so a single account's events always land
-on the same partition and stay ordered.
+One message per transaction change, keyed by `account_id` so a single account's events
+always land on the same partition and stay ordered.
 
 ```json
 {
+  "schema_version": 2,
+  "event_type": "added",
   "account_id": "string",
   "plaid_transaction_id": "string",
-  "raw_payload": {},
-  "normalized_amount": 0.0,
-  "timestamp": "RFC3339"
+  "amount": "42.10",
+  "currency": "USD",
+  "pending": false,
+  "pending_transaction_id": null,
+  "timestamp": "RFC3339",
+  "raw_payload": {}
 }
 ```
 
-Defined in `ingestion/internal/events/events.go` and mirrored by hand in
-`intelligence/schemas.py`. There is no schema registry or codegen step, so a field change on
-one side will not warn you that the other is out of sync.
+- `amount` is a two-decimal string, never a float. Positive means money out, following Plaid's convention.
+- `event_type` is the `/transactions/sync` list the change came from. Only `added` is published today; `modified` and `removed` arrive with the sync rewrite.
+- `pending_transaction_id` links a posted transaction to the pending one it replaces.
+
+The contract is `schemas/normalized_transaction_event.v2.json`. Go (`internal/events`) and
+Python (`intelligence/schemas.py`) each have contract tests that check their model against
+that schema and a shared fixture, so a field change on one side fails a test instead of
+silently breaking the other.
 
 ## Data model
 
@@ -260,6 +270,10 @@ accept and reject, storage, the Plaid client, and the Kafka producer.
 cd dashboard && npm run lint && npm run build
 ```
 
+```bash
+intelligence/venv/bin/python -m pytest intelligence/tests
+```
+
 ## Status
 
 | Area | State |
@@ -273,6 +287,21 @@ cd dashboard && npm run lint && npm run build
 | React dashboard | In progress |
 | Redis caching layer | Planned, not built |
 | Oracle Cloud deployment | Not started |
+
+## Roadmap
+
+Correctness comes first, then new features, and every new feature ships with a measurement.
+
+**Phase 1: correctness**
+- Event schema v2: decimal-string amounts, currency, `added`/`modified`/`removed` event types, and pending-to-posted linking. One JSON Schema checked by contract tests on both the Go and Python sides.
+- Correct `/transactions/sync`: a stored cursor, full pagination, handling of modified and removed transactions, and a restart on mutation during pagination.
+- A dead-letter topic for messages that fail processing, manual offset commits, and a replay command.
+
+**Planned after Phase 1**
+- **Cash-flow forecasting and an underwriting summary.** Answers "is this account financially healthy?" alongside "is this transaction risky?". Covers recurring income and bill detection, income stability, and a P10/P50/P90 balance projection that flags a likely shortfall. The underwriting summary gives plain-English reasons rather than a credit-style score. Forecasts are backtested against held-out history.
+- **A merchant-name cache.** A messy bank string such as `POS SQ *BLUE BOTTLE` is cleaned up once and stored in Postgres, so the same string is never sent to Claude twice. Reports the cache hit rate and the API calls saved.
+- **A cross-item linking velocity rule.** Flags bursts of new bank connections, for example several items linked within 24 hours, which is a common early sign of account-takeover or synthetic-identity fraud. It's one more rule in the risk engine, built on the existing `items.created_at` column, with tests for both the firing and non-firing cases.
+- **Latency benchmarks.** k6 load tests against the ingestion service, with p50/p95/p99 latency reported for webhook handling and end-to-end scoring.
 
 ## Further reading
 
