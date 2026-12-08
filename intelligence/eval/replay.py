@@ -1,10 +1,12 @@
 """Replay a real, labelled dataset through the real pipeline and measure it.
 
-    python -m intelligence.eval.replay --zip ~/datasets/ieee-cis/ieee-fraud-detection.zip
+    python -m intelligence.eval.replay ieee-cis --zip ~/datasets/ieee-cis/ieee-fraud-detection.zip
+    python -m intelligence.eval.replay berka --dir ~/datasets/berka
 
 What a run does:
-  1. Drops and recreates the evaluation database (ledgersignal_eval). It
-     refuses to touch any database whose name doesn't end in "_eval".
+  1. Drops and recreates the dataset's evaluation database (for example
+     ledgersignal_ieee_eval). It refuses to touch any database whose name
+     doesn't end in "_eval".
   2. Applies the real schema with the Go migrations (go run ./cmd/migrate).
   3. Writes every transaction into the transactions table, as the Go sync
      would have. The fraud labels are not written anywhere.
@@ -13,9 +15,10 @@ What a run does:
   5. Starts the real intelligence service (uvicorn intelligence.main:app)
      pointed at that database and topic, with no Claude key, and waits until
      every transaction has a risk score. Then stops it.
-  6. Writes a report: precision and recall against the labels, a
-     transaction-by-transaction check against reference_rules.py, how much
-     the account definition matters, and scoring speed.
+  6. Writes a report (report.py): what the rules flagged, a
+     transaction-by-transaction check against reference_rules.py, and
+     scoring speed. IEEE-CIS adds precision and recall against its labels;
+     Berka, which has none, adds how often ordinary accounts are flagged.
 
 So the numbers come from the same consumer, risk engine and schema the demo
 runs, not from a separate script. The dev database and topic are never
@@ -32,13 +35,12 @@ import csv
 import io
 import json
 import os
-import random
-import statistics
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from typing import Callable
 from pathlib import Path
 
 import psycopg2
@@ -46,53 +48,71 @@ from aiokafka import AIOKafkaProducer
 from aiokafka.admin import AIOKafkaAdminClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import Session
 
 from intelligence import config
 from intelligence.consumer import ensure_topic
-from intelligence.risk_engine import score_transaction_id
 
-from . import ieee_cis, reference_rules
-from .metrics import FLAG_LEVELS, confusion
+from . import berka, ieee_cis, report
+from .dataset import EvalTransaction
 
 REPO = Path(__file__).resolve().parents[2]
-EVAL_DATABASE = "ledgersignal_eval"
-EVAL_TOPIC = "ledgersignal.eval.ieee-cis"
 TOPIC_PARTITIONS = 3  # same as the Go service's topic (kafka.TopicPartitions)
 SERVICE_PORT = 8101
 STALL_SECONDS = 120
-LATENCY_SAMPLE = 500
+
+
+@dataclass(frozen=True)
+class Dataset:
+    item_id: str
+    database: str
+    topic: str
+    out: Path
+
+
+DATASETS = {
+    "ieee-cis": Dataset(ieee_cis.ITEM_ID, "ledgersignal_ieee_eval", "ledgersignal.eval.ieee-cis",
+                        REPO / "docs" / "results" / "ieee-cis.md"),
+    "berka": Dataset(berka.ITEM_ID, "ledgersignal_berka_eval", "ledgersignal.eval.berka",
+                     REPO / "docs" / "results" / "berka.md"),
+}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--zip", required=True, help="path to ieee-fraud-detection.zip")
-    parser.add_argument("--limit", type=int, help="only the first N rows")
-    parser.add_argument("--database", default=EVAL_DATABASE)
-    parser.add_argument("--topic", default=EVAL_TOPIC)
-    parser.add_argument("--instances", type=int, default=TOPIC_PARTITIONS,
-                        help="service instances to run (more than the partition count would sit idle)")
-    parser.add_argument("--out", default=str(REPO / "docs" / "results" / "ieee-cis.md"))
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--report-only", action="store_true")
-    mode.add_argument("--load-only", action="store_true")
+    sub = parser.add_subparsers(dest="dataset", required=True)
+    for name, source_flag, source_help in (
+        ("ieee-cis", "--zip", "path to ieee-fraud-detection.zip"),
+        ("berka", "--dir", "directory holding trans.tsv"),
+    ):
+        p = sub.add_parser(name)
+        p.add_argument(source_flag, dest="source", required=True, help=source_help)
+        p.add_argument("--limit", type=int, help="only the first N rows")
+        p.add_argument("--database", default=DATASETS[name].database)
+        p.add_argument("--topic", default=DATASETS[name].topic)
+        p.add_argument("--instances", type=int, default=TOPIC_PARTITIONS,
+                       help="service instances to run (more than the partition count would sit idle)")
+        p.add_argument("--out", default=str(DATASETS[name].out))
+        mode = p.add_mutually_exclusive_group()
+        mode.add_argument("--report-only", action="store_true")
+        mode.add_argument("--load-only", action="store_true")
     args = parser.parse_args()
+    dataset = DATASETS[args.dataset]
 
     if not args.database.endswith("_eval"):
         sys.exit(f"refusing to use database {args.database!r}: the name must end in _eval")
     url = make_url(config.DATABASE_URL).set(database=args.database)
 
-    print(f"reading {args.zip} ...", flush=True)
-    rows = list(ieee_cis.read(args.zip, args.limit))
-    txns = [t for t, _ in rows]
-    labels = {t.plaid_transaction_id: fraud for t, fraud in rows}
-    print(f"  {len(txns):,} transactions, {sum(labels.values()):,} fraud", flush=True)
+    print(f"reading {args.source} ...", flush=True)
+    reader: Callable = ieee_cis.read if args.dataset == "ieee-cis" else berka.read
+    rows = list(reader(args.source, args.limit))
+    txns: list[EvalTransaction] = [t for t, _ in rows]
+    print(f"  {len(txns):,} transactions", flush=True)
 
     scoring = None
     if not args.report_only:
         reset_database(url)
         migrate(url)
-        load(url, txns)
+        load(url, txns, dataset.item_id)
         if args.load_only:
             print("loaded; stopping as asked (--load-only)")
             return
@@ -100,10 +120,18 @@ def main() -> None:
         asyncio.run(publish(args.topic, txns))
         scoring = score_with_service(url, args.topic, len(txns), args.instances)
 
-    report = build_report(url, txns, labels, scoring, args)
+    engine = create_engine(_dsn(url))
+    try:
+        run = report.collect(engine, txns, scoring, args.limit, TOPIC_PARTITIONS)
+    finally:
+        engine.dispose()
+    if args.dataset == "ieee-cis":
+        text_out = report.ieee_cis(run, {t.plaid_transaction_id: fraud for t, fraud in rows})
+    else:
+        text_out = report.berka(run)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out).write_text(report)
-    print(report)
+    Path(args.out).write_text(text_out)
+    print(text_out)
     print(f"written to {args.out}")
 
 
@@ -134,7 +162,7 @@ def migrate(url) -> None:
     )
 
 
-def load(url, txns) -> None:
+def load(url, txns, item_id: str) -> None:
     """COPY is much faster than INSERTs for half a million rows. One items
     row first, because transactions.item_id references it."""
     started = time.monotonic()
@@ -143,13 +171,13 @@ def load(url, txns) -> None:
         # Not a real Plaid item, so there's no access token to store.
         cur.execute(
             "INSERT INTO items (item_id, access_token_encrypted) VALUES (%s, ''::bytea)",
-            (ieee_cis.ITEM_ID,),
+            (item_id,),
         )
         buffer = io.StringIO()
         writer = csv.writer(buffer)
         for t in txns:
             writer.writerow([
-                ieee_cis.ITEM_ID, t.account_id, t.plaid_transaction_id, json.dumps(t.raw),
+                item_id, t.account_id, t.plaid_transaction_id, json.dumps(t.raw),
                 str(t.amount), t.currency, t.category, t.day.isoformat(), "false",
             ])
         buffer.seek(0)
@@ -184,7 +212,7 @@ async def recreate_topic(topic: str) -> None:
     await ensure_topic(config.KAFKA_BROKERS, topic, TOPIC_PARTITIONS)
 
 
-def event_for(t: ieee_cis.EvalTransaction) -> dict:
+def event_for(t: EvalTransaction) -> dict:
     """The same v2 event the Go service builds (buildTransactionEvent)."""
     return {
         "schema_version": 2,
@@ -281,138 +309,6 @@ def score_with_service(url, topic: str, expected: int, instances: int) -> dict:
             service.wait(timeout=30)
         engine.dispose()
     return {"seconds": time.monotonic() - started, "instances": instances, "logs": str(log_dir)}
-
-
-# --- 6: report ----------------------------------------------------------------
-
-def pct(x: float) -> str:
-    return f"{x:.1%}"
-
-
-def build_report(url, txns, labels, scoring, args) -> str:
-    engine = create_engine(_dsn(url))
-    with engine.connect() as conn:
-        stored = {
-            row.plaid_transaction_id: row
-            for row in conn.execute(text(
-                "SELECT plaid_transaction_id, risk_score, risk_level, reasons FROM risk_signals"
-            ))
-        }
-        first, last = conn.execute(text("SELECT min(created_at), max(created_at) FROM risk_signals")).one()
-    latencies = time_engine(engine, txns)
-    engine.dispose()
-
-    scored = [t for t in txns if t.plaid_transaction_id in stored]
-    unscored = len(txns) - len(scored)
-    lines = [
-        "# IEEE-CIS: risk engine against real fraud labels",
-        "",
-        f"Generated by `python -m intelligence.eval.replay` on {datetime.now(timezone.utc):%Y-%m-%d}."
-        " Every number below comes from the real pipeline: events through Kafka, scored by the"
-        " intelligence service's consumer and risk engine, stored in `risk_signals`.",
-        "",
-        f"- Transactions: **{len(txns):,}** ({sum(labels.values()):,} fraud,"
-        f" {pct(sum(labels.values()) / len(txns))}), {len({t.account_id for t in txns}):,} accounts",
-        f"- Scored by the service: **{len(scored):,}**" + (f" (**{unscored:,} missing**)" if unscored else ""),
-    ]
-    if args.limit:
-        lines.append(f"- Smoke run: first {args.limit:,} rows only")
-
-    # Precision and recall.
-    lines += ["", "## Precision and recall", "",
-              "| Flagged when | Flagged | Precision | Lift over random | Recall |", "|---|---|---|---|---|"]
-    for name, levels in FLAG_LEVELS.items():
-        c = confusion((stored[t.plaid_transaction_id].risk_level in levels, labels[t.plaid_transaction_id])
-                      for t in scored)
-        lines.append(f"| {name} | {c.flagged:,} ({pct(c.flag_rate)}) | {pct(c.precision)} |"
-                     f" {c.lift:.1f}x | {pct(c.recall)} |")
-    lines.append(f"\nRandom flagging would have precision {pct(sum(labels.values()) / len(txns))}"
-                 " (the fraud rate), so lift is precision divided by that.")
-
-    # Each rule on its own.
-    fired = {t.plaid_transaction_id: reference_rules.rules_in(
-        float(stored[t.plaid_transaction_id].risk_score), stored[t.plaid_transaction_id].reasons)
-        for t in scored}
-    lines += ["", "## Each rule on its own", "",
-              "| Rule | Fired on | Precision when it fired | Fraud it caught |", "|---|---|---|---|"]
-    for rule in (reference_rules.AMOUNT_HIGH, reference_rules.AMOUNT_MEDIUM,
-                 reference_rules.VELOCITY, reference_rules.NEW_CATEGORY):
-        c = confusion((rule in fired[t.plaid_transaction_id], labels[t.plaid_transaction_id]) for t in scored)
-        lines.append(f"| {rule} | {c.flagged:,} ({pct(c.flag_rate)}) | {pct(c.precision)} | {pct(c.recall)} |")
-    first_day: dict = {}
-    for t in txns:
-        first_day[t.account_id] = min(t.day, first_day.get(t.account_id, t.day))
-    no_history = sum(1 for t in scored if t.day == first_day[t.account_id])
-    lines.append(f"\n{no_history:,} transactions ({pct(no_history / len(scored))}) are on their"
-                 " account's first day, so the amount rule has no history to compare with.")
-
-    # Cross-check.
-    reference = reference_rules.score_all(txns)
-    mismatches = [
-        t.plaid_transaction_id for t in scored
-        if (float(stored[t.plaid_transaction_id].risk_score), stored[t.plaid_transaction_id].risk_level,
-            fired[t.plaid_transaction_id])
-        != (reference[t.plaid_transaction_id].score, reference[t.plaid_transaction_id].level,
-            reference[t.plaid_transaction_id].rules)
-    ]
-    lines += ["", "## Cross-check against reference_rules.py", "",
-              f"The same rules re-implemented in plain Python over the whole dataset in memory"
-              f" disagree with the pipeline on **{len(mismatches):,}** of {len(scored):,} transactions"
-              " (score, level or which rules fired)."]
-    for pid in mismatches[:5]:
-        s, r = stored[pid], reference[pid]
-        lines.append(f"- `{pid}`: pipeline {float(s.risk_score)} {s.risk_level} {sorted(fired[pid])},"
-                     f" reference {r.score} {r.level} {sorted(r.rules)}")
-
-    # Account definition.
-    keys = {
-        "card1": lambda t: ":".join(t.account_id.split(":")[:2]),
-        "card1 + addr1": lambda t: t.account_id.rsplit(":", 1)[0],
-        "card1 + addr1 + card start day (used above)": lambda t: t.account_id,
-    }
-    lines += ["", "## How much the account definition matters", "",
-              "The dataset has no account ID, so one is built (decision 53). Same rules, same data,"
-              " three definitions, scored with reference_rules.py:", "",
-              "| Account = | Accounts | Flagged | Precision | Lift | Recall |", "|---|---|---|---|---|---|"]
-    for name, key in keys.items():
-        scores = reference_rules.score_all(txns, key)
-        c = confusion((scores[t.plaid_transaction_id].level != "LOW", labels[t.plaid_transaction_id]) for t in txns)
-        lines.append(f"| {name} | {len({key(t) for t in txns}):,} | {pct(c.flag_rate)} | {pct(c.precision)} |"
-                     f" {c.lift:.1f}x | {pct(c.recall)} |")
-
-    # Speed.
-    lines += ["", "## Speed", ""]
-    if scoring:
-        lines.append(f"- Whole run through Kafka: {len(scored):,} scored in {scoring['seconds'] / 60:.1f} min"
-                     f" ({len(scored) / scoring['seconds']:,.0f} per second,"
-                     f" {scoring['instances']} service instance(s), {TOPIC_PARTITIONS} partitions)")
-    if first and last and last > first:
-        lines.append(f"- First to last stored score: {(last - first).total_seconds() / 60:.1f} min")
-    lines.append(f"- Risk engine alone, {len(latencies)} random transactions:"
-                 f" median {statistics.median(latencies):.1f} ms,"
-                 f" p95 {statistics.quantiles(latencies, n=20)[-1]:.1f} ms")
-
-    lines += ["", "## What this does and doesn't show", "",
-              "- The labels mark a whole customer as fraud from the first chargeback on, so a fraudster's"
-              " \"normal\" history is often fraud too. Rules that look for a change from normal can't see that.",
-              "- ProductCD (5 values) stands in for category, so the new-category rule mostly fires on an"
-              " account's first transactions.",
-              "- These are three hand-set rules, not a trained model. The point is an honest, reproducible"
-              " number from the real pipeline, not a competitive score.", ""]
-    return "\n".join(lines)
-
-
-def time_engine(engine, txns) -> list[float]:
-    """Milliseconds for risk_engine to score a random sample, straight from
-    the database (no Kafka), to show what the queries themselves cost."""
-    sample = random.Random(0).sample(txns, min(LATENCY_SAMPLE, len(txns)))
-    out = []
-    with Session(engine) as session:
-        for t in sample:
-            started = time.perf_counter()
-            score_transaction_id(session, t.plaid_transaction_id)
-            out.append((time.perf_counter() - started) * 1000)
-    return out
 
 
 if __name__ == "__main__":

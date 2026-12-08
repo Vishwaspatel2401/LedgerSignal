@@ -1,7 +1,7 @@
 """The real-data evaluation: dataset conversion, the reference rules, metrics.
 
-The full replay needs the 124 MB Kaggle zip, so it isn't run here. These
-tests pin down the pieces it's built from, with tiny made-up inputs.
+The full replays need the datasets (IEEE-CIS's 124 MB Kaggle zip, Berka's export), so they aren't run here. These
+tests pin down the pieces they're built from, with tiny made-up inputs.
 """
 import csv
 import io
@@ -10,7 +10,7 @@ import zipfile
 from datetime import date, timedelta
 from decimal import Decimal
 
-from intelligence.eval import ieee_cis, reference_rules
+from intelligence.eval import berka, ieee_cis, reference_rules
 from intelligence.eval.metrics import confusion
 from intelligence.eval.replay import event_for
 from intelligence.models import Transaction
@@ -178,3 +178,58 @@ def test_confusion_numbers():
 def test_confusion_with_nothing_flagged_is_zero_not_an_error():
     c = confusion([(False, True), (False, False)])
     assert c.precision == 0.0 and c.lift == 0.0
+
+
+# --- berka -------------------------------------------------------------------
+
+BERKA_HEADER = ["trans_id", "account_id", "date", "type", "operation", "amount", "balance",
+                "k_symbol", "bank", "account"]
+
+
+def berka_row(**overrides):
+    base = {"trans_id": "5", "account_id": "1", "date": "1995-04-13", "type": "PRIJEM",
+            "operation": "PREVOD Z UCTU", "amount": "3679", "balance": "4679",
+            "k_symbol": "NULL", "bank": "AB", "account": "41403269"}
+    return {**base, **overrides}
+
+
+def test_berka_money_in_is_negative_like_plaid():
+    credit = berka.to_transaction(berka_row())
+    debit = berka.to_transaction(berka_row(type="VYDAJ", operation="PREVOD NA UCET"))
+    withdrawal = berka.to_transaction(berka_row(type="VYBER", operation="VYBER"))
+
+    assert credit.amount == Decimal("-3679.00")
+    assert debit.amount == Decimal("3679.00")
+    assert withdrawal.amount == Decimal("3679.00")
+    assert credit.currency == "CZK"
+    assert credit.account_id == "berka:1"
+    assert credit.plaid_transaction_id == "berka-5"
+    assert credit.day == date(1995, 4, 13)
+
+
+def test_berka_purpose_wins_over_operation():
+    # A household bill paid by transfer is a household bill, not "a transfer".
+    assert berka.category("PREVOD NA UCET", "SIPO") == "HOUSEHOLD_BILLS"
+    assert berka.category("PREVOD NA UCET", " ") == "TRANSFER_OUT"   # blank purpose
+    assert berka.category("NULL", "UROK") == "INTEREST_EARNED"       # interest has no operation
+    assert berka.category("VYBER", "SANKC. UROK") == "PENALTY_INTEREST"
+    assert berka.category("NULL", "NULL") == "OTHER"
+
+
+def test_berka_reads_in_date_order(tmp_path):
+    with open(tmp_path / berka.TRANS_FILE, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=BERKA_HEADER, delimiter="\t")
+        writer.writeheader()
+        writer.writerow(berka_row(trans_id="1", date="1996-01-02"))
+        writer.writerow(berka_row(trans_id="2", date="1995-01-01"))
+        writer.writerow(berka_row(trans_id="3", date="1995-06-01"))
+
+    ids = [t.plaid_transaction_id for t, label in berka.read(str(tmp_path), limit=2)]
+
+    assert ids == ["berka-2", "berka-3"]
+
+
+def test_berka_event_passes_the_v2_contract():
+    event = NormalizedTransactionEvent.model_validate(event_for(berka.to_transaction(berka_row())))
+    assert event.amount == Decimal("-3679.00")
+    assert event.currency == "CZK"

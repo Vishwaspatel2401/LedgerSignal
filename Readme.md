@@ -96,7 +96,7 @@ intelligence/         Python service
   queries.py          shared read queries
   mcp_server.py       MCP server exposing the same queries
   models.py, db.py, schemas.py, config.py
-  eval/               income-classification accuracy suite; real-data replay (IEEE-CIS)
+  eval/               income-classification accuracy suite; real-data replay (IEEE-CIS, Berka)
 
 dashboard/            React 19 + Vite + d3
 docs/                 design notes, bug log, caveats, project plan
@@ -325,7 +325,7 @@ through Kafka, scored by three instances of the intelligence service. It uses it
 topic, and the labels are never written to the database.
 
 ```bash
-intelligence/venv/bin/python -m intelligence.eval.replay --zip path/to/ieee-fraud-detection.zip
+intelligence/venv/bin/python -m intelligence.eval.replay ieee-cis --zip path/to/ieee-fraud-detection.zip
 ```
 
 Latest run ([full report](docs/results/ieee-cis.md)), flagging MEDIUM or HIGH:
@@ -355,6 +355,51 @@ history is often fraud too, which rules that look for a change from normal can't
 The data isn't in this repository. The competition rules allow non-commercial use for research
 and education, and don't allow redistributing the data, so only code and aggregate results are
 published here. To reproduce, accept the rules on Kaggle and download the zip.
+
+### Risk engine on ordinary bank accounts (Berka)
+
+IEEE-CIS measures what the rules catch. The other half is what they cost: how many alerts ordinary
+customers get. [Berka](https://relational.fel.cvut.cz/dataset/Financial) (the PKDD'99 Czech bank
+dataset) has 1,056,320 real transactions on 4,500 current accounts from 1993–1998: deposits,
+withdrawals, transfers, pensions, interest and fees. It has no fraud labels, so every flag is
+counted as a false alarm. Money in is made negative to match Plaid, and the category comes from
+the payment's stated purpose (pension, household bill, loan) or else the kind of operation
+([decision 56](docs/decisions.md)).
+
+```bash
+# Export the transactions from CTU's public MariaDB (guest account) to a folder outside the repo
+mkdir -p ~/datasets/berka
+docker run --rm -e MYSQL_PWD=ctu-relational mariadb:lts mariadb -h relational.fel.cvut.cz \
+  -u guest --batch financial \
+  -e "SELECT trans_id, account_id, date, type, operation, amount, k_symbol FROM trans" \
+  > ~/datasets/berka/trans.tsv
+intelligence/venv/bin/python -m intelligence.eval.replay berka --dir ~/datasets/berka
+```
+
+Latest run ([full report](docs/results/berka.md)):
+
+| | Result |
+|---|---|
+| Flagged MEDIUM or HIGH | 6.6% of transactions (HIGH: 0.1%) |
+| Alert load | 0.37 alerts per account per active month; 30% of account-months get one |
+| Accounts flagged at least once | 4,488 of 4,500 |
+| Cross-check | the in-memory rules agree on all 1,056,320 |
+| Speed | 285 transactions/s through Kafka (3 instances); 4.0 ms median to score one |
+
+What it shows:
+- **Almost every customer would get an alert.** At 0.37 a month, 99.7% of accounts are flagged
+  at some point. On IEEE-CIS that flag rate bought 1.9x random precision, so most of these alerts
+  would be noise.
+- **Money in is flagged six times as often as money out** (13.4% against 2.3%). Cash deposits
+  and incoming transfers are 26–29% flagged. The amount rule averages money in and out together,
+  and Berka accounts get small monthly interest credits and fees, so the average is low and every
+  salary-sized deposit looks large. Inflows and outflows need separate baselines.
+- **Long histories make scoring slower.** Berka accounts have a median of 208 transactions, so the
+  history query reads hundreds of rows scattered across the table: 4 ms against 1 ms on IEEE-CIS.
+  A covering index makes it index-only (633 buffer reads down to 11 in a test); not yet applied.
+
+No licence is stated for the dataset, so only code and aggregate results are published here; the
+data stays outside the repository.
 
 ### Income classification
 
@@ -485,6 +530,7 @@ in CI they fail instead.
 | Dead-letter topic, retries, replay | Done |
 | Transactional outbox for Go → Kafka | Done |
 | Real-data evaluation: IEEE-CIS replay, precision and recall | Done |
+| Real-data evaluation: Berka replay, false-alarm rate on 1M transactions | Done |
 | CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
 | React dashboard | In progress |
 | Oracle Cloud deployment | Not started |

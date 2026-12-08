@@ -21,7 +21,7 @@ from typing import Callable, Iterable
 
 from intelligence import risk_engine as rules
 
-from .ieee_cis import EvalTransaction
+from .dataset import EvalTransaction
 
 AMOUNT_HIGH = "amount_high"
 AMOUNT_MEDIUM = "amount_medium"
