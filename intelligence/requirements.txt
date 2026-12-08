@@ -1,7 +1,15 @@
-# Direct dependencies, pinned to the versions tested on the dev machine, so CI
-# and every laptop install the same thing. Upgrade on purpose: change a pin,
-# run the tests, commit. (An unpinned sqlalchemy once let CI install 2.1,
-# whose default Postgres driver differs from 2.0's; see docs/bugs.md.)
+# Direct dependencies: what this service actually imports, pinned.
+#
+# Don't install from this file. Install from requirements.lock, which pins
+# every package (including the ones these pull in) with hashes, so CI and
+# every laptop get byte-for-byte the same thing.
+#
+# To upgrade: change a pin here, regenerate the lock, run the tests, commit both:
+#   uv pip compile intelligence/requirements.txt --universal --python-version 3.14 \
+#     --generate-hashes -o intelligence/requirements.lock
+#
+# (An unpinned sqlalchemy once let CI install 2.1, whose default Postgres
+# driver differs from 2.0's; see docs/bugs.md.)
 fastapi==0.141.1
 uvicorn[standard]==0.52.4
 sqlalchemy==2.0.52

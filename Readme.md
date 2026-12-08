@@ -1,5 +1,7 @@
 # LedgerSignal
 
+[![CI](https://github.com/Vishwaspatel2401/LedgerSignal/actions/workflows/ci.yml/badge.svg)](https://github.com/Vishwaspatel2401/LedgerSignal/actions/workflows/ci.yml)
+
 Transaction ingestion and risk-scoring pipeline built on the Plaid Sandbox API. A Go
 service ingests and normalizes bank transactions and publishes them to Kafka; a Python
 service consumes them, scores them against a rule engine, enriches them with Claude, and
@@ -11,28 +13,33 @@ Status: runs locally end to end. The dashboard is in progress and nothing is dep
 
 ```
 Plaid Sandbox
-     │  webhooks + /transactions/sync
+     │  webhooks + /transactions/sync (stored cursor, all pages)
      ▼
-┌──────────────────────────────┐
-│ ingestion (Go, :8080)        │
-│  chi router → worker pool    │
-│  normalize → Postgres        │
-└──────────┬───────────────────┘
-           │ NormalizedTransactionEvent, keyed by account_id
+┌──────────────────────────────────┐
+│ ingestion (Go, :8080)            │
+│  chi router → worker pool        │
+│  sync → one DB transaction       │
+│  → publish events → save cursor  │
+└──────────┬───────────────────────┘
+           │ NormalizedTransactionEvent v2, keyed by account_id
            ▼
     Redpanda / Kafka (:19092)
-    topic: normalized-transactions
-           │ group: intelligence-service
+    topic: normalized-transactions (3 partitions)
+           │ group: intelligence-service, manual commits
            ▼
-┌──────────────────────────────┐        ┌──────────────────────┐
-│ intelligence (Python, :8000) │        │ mcp_server (stdio)   │
-│  aiokafka consumer           │        │  3 tools over the DB │
-│  risk engine (rules)         │        └──────────────────────┘
-│  Claude enrichment           │
-│  FastAPI: REST + NL query    │
-└──────────┬───────────────────┘
-           │
-           ▼
+┌──────────────────────────────────┐        ┌──────────────────────┐
+│ intelligence (Python, :8000)     │        │ mcp_server (stdio)   │
+│  aiokafka consumer, 3 retries    │        │  3 tools over the DB │
+│  risk engine (point-in-time)     │        └──────────────────────┘
+│  Claude enrichment               │
+│  FastAPI: REST + NL query        │
+└──────┬───────────────────┬───────┘
+       │                   │ still failing after retries, or invalid
+       │                   ▼
+       │        normalized-transactions.dlq
+       │                   │ replay_dlq (manual, after a fix)
+       │                   └──► back to normalized-transactions
+       ▼
    dashboard (React + Vite, :5173)
 ```
 
@@ -96,6 +103,13 @@ DATABASE_URL=postgres://ledgersignal:devpassword@localhost:5433/ledgersignal?ssl
 ENCRYPTION_KEY=<32-byte key, base64>
 KAFKA_BROKERS=localhost:19092
 KAFKA_TOPIC=normalized-transactions
+```
+
+Create the Python environment from the lockfile, which pins every package with hashes:
+
+```bash
+python3.14 -m venv intelligence/venv
+intelligence/venv/bin/pip install -r intelligence/requirements.lock
 ```
 
 Configure `intelligence/.env`:
@@ -339,9 +353,13 @@ in CI they fail instead.
 | Rule-based risk engine | Done |
 | Claude enrichment, NL query, MCP | Done |
 | Security hardening and audit logging | Done |
+| Transactions sync: cursor, pagination, modified and removed | Done |
+| Dead-letter topic, retries, replay | Done |
+| CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
 | React dashboard | In progress |
-| Redis caching layer | Planned, not built |
 | Oracle Cloud deployment | Not started |
+
+Redis was in an early design and was dropped: nothing here is slow enough to need a cache yet.
 
 ## Roadmap
 

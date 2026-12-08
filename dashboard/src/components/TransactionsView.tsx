@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type TransactionRow } from "../api";
-import { RiskPill, formatAmount } from "./RiskPill";
+import { formatAmount } from "../format";
+import { RiskPill } from "./RiskPill";
 
 export function TransactionsView() {
   const [rows, setRows] = useState<TransactionRow[]>([]);
