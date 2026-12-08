@@ -1,10 +1,28 @@
 """The Kafka consumer loop — reads NormalizedTransactionEvent messages off the
 topic Go publishes to, scores each one, and writes the result to risk_signals.
+
+What happens to each message:
+
+  1. It can't be parsed or fails the v2 contract  -> dead-letter queue (DLQ),
+     no retries: the same bytes will fail the same way every time.
+  2. It's a "removed" event                       -> skipped, nothing to score.
+  3. Scoring fails                                -> retried MAX_ATTEMPTS times
+     with exponential backoff, then sent to the DLQ.
+  4. Scoring succeeds                             -> done.
+
+Only after one of those outcomes is the message's offset committed. So a
+crash halfway through means the message is read again on restart
+(at-least-once delivery), and no message is ever silently dropped: it is
+either processed, skipped on purpose, or parked in the DLQ where
+`python -m intelligence.replay_dlq` can send it back.
 """
 import asyncio
 import logging
+from datetime import datetime, timezone
+from typing import Awaitable, Callable
 
-from aiokafka import AIOKafkaConsumer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert
 
@@ -17,42 +35,114 @@ from .schemas import NormalizedTransactionEvent
 
 logger = logging.getLogger(__name__)
 
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_SECONDS = 1.0
+MAX_ERROR_HEADER_CHARS = 500
+DLQ_PARTITIONS = 1
 
-async def consume_forever() -> None:
+# Kafka's error code for "topic already exists" in a CreateTopics response.
+_TOPIC_ALREADY_EXISTS = 36
+
+# Outcomes returned by handle_message (also what the logs and tests check).
+PROCESSED = "processed"
+SKIPPED = "skipped"
+DEAD_LETTERED = "dead_lettered"
+
+ProcessFn = Callable[[NormalizedTransactionEvent], Awaitable[None]]
+DeadLetterFn = Callable[..., Awaitable[None]]
+SleepFn = Callable[[float], Awaitable[None]]
+
+
+async def consume_forever(
+    *,
+    topic: str | None = None,
+    dlq_topic: str | None = None,
+    group_id: str | None = None,
+    bootstrap_servers: str | None = None,
+    process: ProcessFn | None = None,
+    sleep: SleepFn = asyncio.sleep,
+) -> None:
     """Runs until cancelled — meant to be launched as a background asyncio
-    task from the FastAPI app's lifespan (see main.py)."""
+    task from the FastAPI app's lifespan (see main.py).
+
+    The keyword arguments default to the values in config; tests pass their
+    own topics and a fake `process` so they can run against a real broker
+    without touching the real topics or the database.
+    """
+    topic = topic or config.KAFKA_TOPIC
+    dlq_topic = dlq_topic or config.KAFKA_DLQ_TOPIC
+    group_id = group_id or config.KAFKA_GROUP_ID
+    bootstrap_servers = bootstrap_servers or config.KAFKA_BROKERS
+
+    await ensure_topic(bootstrap_servers, dlq_topic, DLQ_PARTITIONS)
+
+    producer = AIOKafkaProducer(bootstrap_servers=bootstrap_servers, acks="all")
     consumer = AIOKafkaConsumer(
-        config.KAFKA_TOPIC,
-        bootstrap_servers=config.KAFKA_BROKERS,
-        group_id=config.KAFKA_GROUP_ID,
+        topic,
+        bootstrap_servers=bootstrap_servers,
+        group_id=group_id,
         # "earliest" so a brand-new consumer group (or one whose offsets were
         # deliberately reset) replays the topic from the start, rather than
         # silently skipping everything published before it first connected —
         # this is exactly the "replay by resetting the consumer group" story
         # from the README's Section 9a.
         auto_offset_reset="earliest",
-        enable_auto_commit=True,
+        # Off: auto-commit commits on a timer, whether or not the message was
+        # actually handled. A crash right after an auto-commit would lose
+        # every message read since. We commit ourselves, after handling.
+        enable_auto_commit=False,
     )
-    await consumer.start()
+    await producer.start()
+    try:
+        await consumer.start()
+    except BaseException:
+        await producer.stop()
+        raise
     logger.info(
-        "Kafka consumer started (topic=%s, group=%s)",
-        config.KAFKA_TOPIC,
-        config.KAFKA_GROUP_ID,
+        "Kafka consumer started (topic=%s, dlq=%s, group=%s)", topic, dlq_topic, group_id
     )
 
+    dead_letter = DeadLetterPublisher(producer, dlq_topic)
     try:
-        async for message in consumer:
-            await _handle_message(message.value)
+        async for record in consumer:
+            # If this raises (only possible when the DLQ itself is down), the
+            # offset is NOT committed and the loop dies. On restart the same
+            # message is read again. Better to stop than to commit a message
+            # that went nowhere.
+            await handle_message(
+                record, process=process, dead_letter=dead_letter.send, sleep=sleep
+            )
+            await consumer.commit(
+                {TopicPartition(record.topic, record.partition): record.offset + 1}
+            )
     finally:
         await consumer.stop()
+        await producer.stop()
 
 
-async def _handle_message(raw_value: bytes) -> None:
+async def handle_message(
+    record,
+    *,
+    dead_letter: DeadLetterFn,
+    process: ProcessFn | None = None,
+    sleep: SleepFn = asyncio.sleep,
+) -> str:
+    """Decide what happens to one Kafka record. Returns PROCESSED, SKIPPED or
+    DEAD_LETTERED. Raises only if dead_letter raises.
+
+    Kept free of any Kafka client so it can be unit-tested with fakes.
+    """
+    process = process or _process_in_thread
+
     try:
-        event = NormalizedTransactionEvent.model_validate_json(raw_value)
-    except Exception:
-        logger.exception("failed to parse Kafka message as NormalizedTransactionEvent, skipping")
-        return
+        event = NormalizedTransactionEvent.model_validate_json(record.value)
+    except Exception as exc:
+        logger.warning(
+            "invalid message at %s[%d]@%d, sending to DLQ: %s",
+            record.topic, record.partition, record.offset, exc,
+        )
+        await dead_letter(record, reason="invalid_message", error=exc, attempts=0)
+        return DEAD_LETTERED
 
     if event.event_type == "removed":
         # The transaction no longer exists at the bank (e.g. a pending one
@@ -60,18 +150,105 @@ async def _handle_message(raw_value: bytes) -> None:
         # risk signal is kept for history, and every query hides it through
         # transactions.removed_at.
         logger.info("skipping removed transaction plaid_transaction_id=%s", event.plaid_transaction_id)
-        return
+        return SKIPPED
 
-    try:
-        # SQLAlchemy + psycopg2 here are synchronous (blocking) calls, but
-        # this whole function runs inside aiokafka's asyncio event loop.
-        # asyncio.to_thread runs the blocking DB work on a separate thread,
-        # so one slow query doesn't stall every other message being consumed.
-        await asyncio.to_thread(_process_event, event)
-    except Exception:
-        logger.exception(
-            "failed to process transaction plaid_transaction_id=%s", event.plaid_transaction_id
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            await process(event)
+            return PROCESSED
+        except Exception as exc:
+            if attempt == MAX_ATTEMPTS:
+                logger.exception(
+                    "giving up on plaid_transaction_id=%s after %d attempts, sending to DLQ",
+                    event.plaid_transaction_id, attempt,
+                )
+                await dead_letter(record, reason="processing_failed", error=exc, attempts=attempt)
+                return DEAD_LETTERED
+            delay = BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)  # 1s, 2s, ...
+            logger.warning(
+                "attempt %d/%d failed for plaid_transaction_id=%s (%s), retrying in %.1fs",
+                attempt, MAX_ATTEMPTS, event.plaid_transaction_id, exc, delay,
+            )
+            await sleep(delay)
+
+    raise AssertionError("unreachable")  # the loop always returns
+
+
+class DeadLetterPublisher:
+    """Copies a failed record to the DLQ topic: same key, same value bytes,
+    plus headers saying why it failed and where it came from."""
+
+    def __init__(self, producer: AIOKafkaProducer, dlq_topic: str):
+        self._producer = producer
+        self._topic = dlq_topic
+
+    async def send(self, record, *, reason: str, error: BaseException, attempts: int) -> None:
+        await self._producer.send_and_wait(
+            self._topic,
+            value=record.value,
+            key=record.key,
+            headers=dlq_headers(record, reason=reason, error=error, attempts=attempts),
         )
+
+
+def dlq_headers(record, *, reason: str, error: BaseException, attempts: int,
+                now: datetime | None = None) -> list[tuple[str, bytes]]:
+    now = now or datetime.now(timezone.utc)
+    error_text = f"{type(error).__name__}: {error}"[:MAX_ERROR_HEADER_CHARS]
+    return [
+        ("dlq.reason", reason.encode()),
+        ("dlq.error", error_text.encode()),
+        ("dlq.attempts", str(attempts).encode()),
+        ("dlq.original_topic", record.topic.encode()),
+        ("dlq.original_partition", str(record.partition).encode()),
+        ("dlq.original_offset", str(record.offset).encode()),
+        ("dlq.failed_at", now.isoformat().encode()),
+    ]
+
+
+async def ensure_topic(bootstrap_servers: str, topic: str, partitions: int) -> None:
+    """Create a topic if it doesn't exist. An existing topic is left alone.
+
+    The intelligence service owns its DLQ topic, the same way the Go service
+    owns the main topic (see EnsureTopic in ingestion/internal/kafka).
+    """
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap_servers)
+    await admin.start()
+    try:
+        response = await admin.create_topics(
+            [NewTopic(name=topic, num_partitions=partitions, replication_factor=1)]
+        )
+    finally:
+        await admin.close()
+    # aiokafka reports per-topic errors in the response instead of raising.
+    for name, code, message in response.topic_errors:
+        if code not in (0, _TOPIC_ALREADY_EXISTS):
+            raise RuntimeError(f"could not create topic {name}: error {code} {message}")
+
+
+async def topic_partitions(bootstrap_servers: str, topic: str) -> list[int]:
+    """The topic's partition numbers, or [] if it doesn't exist.
+
+    Checks list_topics first: on a broker with auto-create enabled (Redpanda
+    in dev mode), describing a missing topic would quietly create it.
+    """
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap_servers)
+    await admin.start()
+    try:
+        if topic not in await admin.list_topics():
+            return []
+        [described] = await admin.describe_topics([topic])
+        return sorted(p["partition"] for p in described["partitions"])
+    finally:
+        await admin.close()
+
+
+async def _process_in_thread(event: NormalizedTransactionEvent) -> None:
+    # SQLAlchemy + psycopg2 here are synchronous (blocking) calls, but the
+    # consumer runs inside an asyncio event loop. asyncio.to_thread runs the
+    # blocking DB work on a separate thread, so the event loop (and the
+    # FastAPI routes sharing it) isn't stalled by a slow query.
+    await asyncio.to_thread(_process_event, event)
 
 
 def _process_event(event: NormalizedTransactionEvent) -> None:
@@ -92,9 +269,9 @@ def _process_event(event: NormalizedTransactionEvent) -> None:
         enrichment = enrich_transaction(txn, assessment)
 
         # Idempotent upsert — same discipline as Go's ON CONFLICT pattern.
-        # Re-processing the same event (e.g. after a consumer restart before
-        # the last offset commit) updates the row instead of erroring or
-        # duplicating it.
+        # Re-processing the same event (at-least-once delivery means this
+        # can happen, e.g. after a crash before the offset commit) updates
+        # the row instead of erroring or duplicating it.
         stmt = insert(RiskSignal).values(
             plaid_transaction_id=event.plaid_transaction_id,
             risk_score=assessment.score,

@@ -50,6 +50,12 @@ group them by area, so they aren't always in numeric order.
 | 30 | Removed transactions are not re-scored; their old risk signal is kept | Risk |
 | 31 | Python database tests run in a throwaway schema inside a rolled-back transaction | Testing |
 | 32 | Pin direct Python dependencies and name the database driver explicitly | Infrastructure |
+| 33 | A message that keeps failing goes to a dead-letter topic, and the consumer moves on | Reliability |
+| 34 | Commit offsets by hand, after each message is handled (at-least-once) | Reliability |
+| 35 | Retry in place 3 times with backoff; never retry an invalid message | Reliability |
+| 36 | If the dead-letter topic can't be written, stop without committing | Reliability |
+| 37 | Each service creates the topic it owns on startup | Kafka |
+| 38 | Replay is a manual command with its own consumer group, bounded at start | Reliability |
 
 ---
 
@@ -579,3 +585,117 @@ Python 3.14, which is no longer a problem because the pinned versions all have 3
 
 **Revisit when:** a transitive dependency causes a difference between CI and a laptop. Then move
 to a full lock file (pip-tools `requirements.lock` or uv).
+
+## Failure handling (Phase 1, Step 3)
+
+### 33. A message that keeps failing goes to a dead-letter topic, and the consumer moves on
+
+**Decision:** When a message can't be parsed, or still fails after its retries, the consumer copies
+it to `normalized-transactions.dlq` and carries on with the next message. The copy keeps the
+original key and value bytes, plus headers: `dlq.reason` (`invalid_message` or
+`processing_failed`), `dlq.error`, `dlq.attempts`, the original topic, partition and offset, and
+`dlq.failed_at`.
+
+**Why:**
+- Before this, a failed message was logged and lost. Now nothing is dropped: every message is processed, skipped on purpose (`removed`), or parked where it can be inspected and replayed.
+- The alternative, stopping the partition until the message succeeds, lets one bad message block every account on that partition. A poison message would stop scoring entirely.
+- The original bytes are kept untouched, so the DLQ copy is exactly what Go sent, and the headers say where to find the original.
+
+**Trade-off:**
+- Ordering for that account is broken. Later events for the same account are processed before the dead-lettered one.
+- A replayed event can be older than what's already been scored. Scoring uses the event's `amount`, so replaying a stale `added` after a newer `modified` would score the old amount.
+
+**Revisit when:** ordering per account matters for correctness. Options: score from the current
+database row instead of the event (then any replay is harmless), or park every later event for
+the same key behind the failed one.
+
+### 34. Commit offsets by hand, after each message is handled (at-least-once)
+
+**Decision:** `enable_auto_commit=False`. The consumer commits a message's offset only after it was
+processed, skipped, or written to the DLQ.
+
+**Why:**
+- Auto-commit commits on a timer, whether or not the message was handled. A crash just after an auto-commit loses every message read since.
+- Committing after handling means a crash causes a re-read, never a loss.
+- Re-reads are safe because the risk signal write is an idempotent upsert (decision 7).
+
+**Trade-off:**
+- Messages can be processed twice (at-least-once, not exactly-once).
+- One commit per message is an extra round trip to the broker. Fine at this volume.
+
+**Revisit when:** throughput matters. Then commit every N messages or every few seconds, still only
+offsets that have been handled.
+
+### 35. Retry in place 3 times with backoff; never retry an invalid message
+
+**Decision:** A processing failure is retried in the consumer, up to 3 attempts in all, waiting 1s
+then 2s. A message that can't be parsed or fails the v2 contract goes straight to the DLQ with
+`attempts=0`.
+
+**Why:**
+- Most processing failures are short: a database restart, a dropped connection. A few seconds of retry rides them out without filling the DLQ.
+- Invalid bytes fail the same way every time, so retrying them only adds delay.
+
+**Trade-off:**
+- While a message is being retried, its partition waits, up to about 3 seconds.
+- Every exception is retried, including ones that can never succeed, such as a transaction row that doesn't exist.
+- An outage longer than a few seconds sends everything in that window to the DLQ, and it has to be replayed.
+
+**Revisit when:** outages last longer than the retry window. Then add retry topics with longer
+delays (for example `.retry.1m`, `.retry.10m`), and split errors into retryable and permanent.
+
+### 36. If the dead-letter topic can't be written, stop without committing
+
+**Decision:** If sending to the DLQ fails, the consumer raises, doesn't commit, and stops. The app
+logs it at `CRITICAL`, and `/health` returns 503 with the error.
+
+**Why:**
+- Committing would lose the message: it was neither processed nor parked.
+- Stopping keeps the offset where it was, so the message is read again after a restart.
+- Before the 503, the consumer was a background task in the web process. If it died, the web server kept answering `200 ok` and nobody would know.
+
+**Trade-off:** One unreachable broker stops all scoring. Something has to restart the process; in
+local dev, that's a person.
+
+**Revisit when:** this runs under an orchestrator. Point its health check at `/health` so it
+restarts the process automatically.
+
+### 37. Each service creates the topic it owns on startup
+
+**Decision:** The Go service creates `normalized-transactions` with 3 partitions on startup
+(`EnsureTopic`). The Python service creates `normalized-transactions.dlq` with 1 partition. If a
+topic already exists, it's left as it is.
+
+**Why:**
+- The real topic had been recreated by hand with 1 partition after a broker reset, unlike what `docs/kafka.md` said. Creating it in code means the partition count is written down and applied.
+- Each topic is created by the service that writes to it, the same way each service owns its own tables (decision 5).
+- The DLQ gets 1 partition because it's low volume, and one partition keeps it in the order things failed.
+
+**Trade-off:**
+- An existing topic isn't changed. If it has the wrong partition count, startup doesn't notice or fix it.
+- Adding partitions to an existing topic changes which partition each key goes to. Old and new events for one account can end up on different partitions. That was acceptable here because the consumer had read everything before the change.
+
+**Revisit when:** there's more than one environment. Then manage topics as configuration (for
+example Terraform or a startup check that fails on a mismatch), not just "create if missing".
+
+### 38. Replay is a manual command with its own consumer group, bounded at start
+
+**Decision:** `python -m intelligence.replay_dlq [--dry-run] [--limit N]` reads the DLQ with the
+`intelligence-dlq-replay` consumer group. It only reads up to where the DLQ ended when the command
+started. For each message it re-publishes the original key and value to the main topic, waits for
+the broker to confirm, then commits.
+
+**Why:**
+- Replay should happen after a person has fixed the cause, so it's a command, not something automatic.
+- Its own consumer group remembers what's been replayed, so running it twice doesn't replay twice.
+- Stopping at the starting end offset means a message that fails again and lands back in the DLQ isn't picked up again in the same run. No loop.
+- Publish, then commit: a crash in between replays a message twice, which is safe (decision 34).
+- `--dry-run` shows what would happen and changes nothing.
+
+**Trade-off:**
+- All or nothing by position. It can't replay only one `dlq.reason`, or skip a single message.
+- A message that's still broken simply goes back to the DLQ.
+
+**Revisit when:** the DLQ holds a mix of causes and only some are fixed. Then add a filter by
+reason, or by original offset.
+

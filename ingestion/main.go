@@ -111,6 +111,11 @@ func main() {
 
 	// Build the Kafka producer once. KAFKA_BROKERS/KAFKA_TOPIC are plain
 	// config (not secrets), read the same way as everything else in .env.
+	// Create the event topic if this is a fresh environment, so publishing
+	// never falls back to the broker's auto-create (which uses 1 partition).
+	if err := kafkaproducer.EnsureTopic(os.Getenv("KAFKA_BROKERS"), os.Getenv("KAFKA_TOPIC"), kafkaproducer.TopicPartitions); err != nil {
+		log.Fatalf("failed to ensure Kafka topic: %v", err)
+	}
 	producer := kafkaproducer.NewProducer(os.Getenv("KAFKA_BROKERS"), os.Getenv("KAFKA_TOPIC"))
 	defer producer.Close()
 

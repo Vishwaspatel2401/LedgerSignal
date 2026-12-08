@@ -46,3 +46,19 @@ def db_session():
         outer.rollback()  # drops the schema, the tables and every row
         connection.close()
         engine.dispose()
+
+
+@pytest.fixture
+def kafka_brokers():
+    """The broker address, after checking something is listening there.
+    Skips locally if Redpanda isn't running; fails in CI."""
+    import socket
+
+    host, _, port = config.KAFKA_BROKERS.split(",")[0].rpartition(":")
+    try:
+        socket.create_connection((host, int(port)), timeout=2).close()
+    except OSError as exc:
+        if os.environ.get("CI"):
+            pytest.fail(f"Kafka not reachable in CI: {exc}")
+        pytest.skip(f"Kafka not reachable ({exc}); start it with `docker compose up -d redpanda`")
+    return config.KAFKA_BROKERS

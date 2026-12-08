@@ -7,6 +7,7 @@ import asyncio
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 from intelligence import consumer, queries
 from intelligence.models import Item, RiskSignal, Transaction
@@ -152,14 +153,23 @@ def test_summary_spend_ignores_removed(db_session):
 
 # --- consumer ----------------------------------------------------------------
 
-def test_consumer_does_not_score_removed_events(monkeypatch):
-    scored = []
-    monkeypatch.setattr(consumer, "_process_event", lambda event: scored.append(event))
+def test_consumer_does_not_score_removed_events():
+    scored, dead = [], []
 
-    removed = event_for("gone", "4.50", event_type="removed")
-    asyncio.run(consumer._handle_message(removed.model_dump_json().encode()))
+    async def process(event):
+        scored.append(event)
+
+    async def dead_letter(rec, **info):
+        dead.append(info)
+
+    def handle(event):
+        rec = SimpleNamespace(topic="t", partition=0, offset=0, key=None,
+                              value=event.model_dump_json().encode(), headers=[])
+        return asyncio.run(consumer.handle_message(rec, process=process, dead_letter=dead_letter))
+
+    assert handle(event_for("gone", "4.50", event_type="removed")) == consumer.SKIPPED
     assert scored == []
 
-    added = event_for("new", "4.50", event_type="added")
-    asyncio.run(consumer._handle_message(added.model_dump_json().encode()))
+    assert handle(event_for("new", "4.50", event_type="added")) == consumer.PROCESSED
     assert [e.plaid_transaction_id for e in scored] == ["new"]
+    assert dead == []

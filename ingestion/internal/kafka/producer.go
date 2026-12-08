@@ -6,6 +6,9 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"strconv"
 	"time"
 
 	kafkago "github.com/segmentio/kafka-go"
@@ -58,6 +61,45 @@ func (p *Producer) Publish(ctx context.Context, event events.NormalizedTransacti
 		Key:   []byte(event.AccountID),
 		Value: value,
 	})
+}
+
+// TopicPartitions is how many partitions the event topic is created with.
+// More than one, so per-account ordering via the Hash balancer actually
+// matters and can be tested; small, because this is a single-broker setup.
+const TopicPartitions = 3
+
+// EnsureTopic creates topic with the given number of partitions if it
+// doesn't exist yet, so a fresh environment never depends on someone running
+// `rpk topic create` by hand. If the topic already exists it's left alone,
+// even if its partition count differs: changing partitions moves keys to
+// different partitions, which is a deliberate operation, not a startup one.
+// Topics are created through the cluster's controller broker.
+func EnsureTopic(brokerAddr, topic string, partitions int) error {
+	conn, err := kafkago.Dial("tcp", brokerAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	controller, err := conn.Controller()
+	if err != nil {
+		return err
+	}
+	ctrl, err := kafkago.Dial("tcp", net.JoinHostPort(controller.Host, strconv.Itoa(controller.Port)))
+	if err != nil {
+		return err
+	}
+	defer ctrl.Close()
+
+	err = ctrl.CreateTopics(kafkago.TopicConfig{
+		Topic:             topic,
+		NumPartitions:     partitions,
+		ReplicationFactor: 1,
+	})
+	if err != nil && !errors.Is(err, kafkago.TopicAlreadyExists) {
+		return err
+	}
+	return nil
 }
 
 // Close releases the writer's underlying connections. Should be called once,

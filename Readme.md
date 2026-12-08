@@ -108,6 +108,9 @@ KAFKA_GROUP_ID=intelligence-service
 ANTHROPIC_API_KEY=...
 ```
 
+Optional: `KAFKA_DLQ_TOPIC` (default `<KAFKA_TOPIC>.dlq`). Each service creates the
+topic it writes to on startup, so there's no topic setup step.
+
 Leaving `ANTHROPIC_API_KEY` unset is supported. Enrichment no-ops cleanly instead of
 failing, which is useful for bulk rule-engine testing without per-transaction API cost.
 
@@ -195,6 +198,36 @@ Python (`intelligence/schemas.py`) each have contract tests that check their mod
 that schema and a shared fixture, so a field change on one side fails a test instead of
 silently breaking the other.
 
+## Failed messages and replay
+
+The consumer commits a message's offset only after the message is handled, so a crash means it's
+read again, never lost (at-least-once). The risk-signal write is an idempotent upsert, so a
+second read is harmless.
+
+| Message | What happens |
+| --- | --- |
+| Valid, scored fine | Done |
+| `event_type` is `removed` | Skipped: nothing to score |
+| Not valid JSON, or fails the v2 contract | Sent to the dead-letter topic at once (retrying can't help) |
+| Valid, but scoring fails | Retried 3 times (waits 1s, then 2s), then sent to the dead-letter topic |
+
+Dead-lettered messages go to `normalized-transactions.dlq` unchanged (same key and value), with
+`dlq.*` headers: the reason, the error, the attempt count, and the original topic, partition
+and offset. If the dead-letter topic itself can't be written, the consumer stops without
+committing and `/health` returns 503.
+
+Once the cause is fixed, send them back:
+
+```bash
+intelligence/venv/bin/python -m intelligence.replay_dlq --dry-run
+intelligence/venv/bin/python -m intelligence.replay_dlq --limit 10
+intelligence/venv/bin/python -m intelligence.replay_dlq
+```
+
+Replay remembers where it stopped, and only reads up to where the dead-letter topic ended when
+it started, so a message that fails again doesn't loop. The reasoning is in
+`docs/decisions.md` (decisions 33 to 38).
+
 ## Data model
 
 | Table | Owner | Notes |
@@ -274,6 +307,14 @@ cd dashboard && npm run lint && npm run build
 intelligence/venv/bin/python -m pytest intelligence/tests
 ```
 
+Covers the event contract, removed transactions in every rule and query, and the consumer: each
+retry and dead-letter path with fakes, plus a real-broker test that sends good, garbage and
+poison messages through the consumer and checks the dead-letter topic, the committed offsets,
+and replay.
+
+The Kafka and Postgres tests need `docker compose up -d`. Without it they're skipped locally;
+in CI they fail instead.
+
 ## Status
 
 | Area | State |
@@ -296,6 +337,8 @@ Correctness comes first, then new features, and every new feature ships with a m
 - Event schema v2: decimal-string amounts, currency, `added`/`modified`/`removed` event types, and pending-to-posted linking. One JSON Schema checked by contract tests on both the Go and Python sides.
 - Correct `/transactions/sync`: a stored cursor, full pagination, handling of modified and removed transactions, and a restart on mutation during pagination.
 - A dead-letter topic for messages that fail processing, manual offset commits, and a replay command.
+
+All three are done.
 
 **Planned after Phase 1**
 - **Cash-flow forecasting and an underwriting summary.** Answers "is this account financially healthy?" alongside "is this transaction risky?". Covers recurring income and bill detection, income stability, and a P10/P50/P90 balance projection that flags a likely shortfall. The underwriting summary gives plain-English reasons rather than a credit-style score. Forecasts are backtested against held-out history.
