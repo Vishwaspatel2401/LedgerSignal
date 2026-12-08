@@ -42,6 +42,10 @@ func NewSchema(t *testing.T, ctx context.Context) *pgxpool.Pool {
 		t.Skipf("skipping: Postgres not reachable (%v); start it with `docker compose up -d postgres`", err)
 	}
 
+	if err := installExtensions(ctx, admin); err != nil {
+		t.Fatalf("install extensions: %v", err)
+	}
+
 	b := make([]byte, 6)
 	rand.Read(b)
 	schema := "test_" + hex.EncodeToString(b)
@@ -72,6 +76,35 @@ func NewSchema(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+// extensionsLockID serializes installExtensions across test packages.
+const extensionsLockID int64 = 0x4c535445 // "LSTE"
+
+// installExtensions installs the extensions the migrations need in public,
+// once, before any test schema exists.
+//
+// Extensions belong to the whole database, not to a schema. Migration 1 runs
+// CREATE EXTENSION IF NOT EXISTS pgcrypto. On a fresh database (CI) that
+// installs pgcrypto into whichever test schema migrates first, and dropping
+// that schema removes it again. go test runs packages in parallel, so two
+// packages migrating at the same moment both tried to create it, and one
+// failed with a duplicate key in pg_extension. With pgcrypto already in
+// public, the migration's CREATE is always a no-op. The advisory lock makes
+// the first install safe when several packages start at once.
+func installExtensions(ctx context.Context, admin *pgxpool.Pool) error {
+	tx, err := admin.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", extensionsLockID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public"); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // RandomLockID returns an advisory lock key for one test. Advisory locks are
