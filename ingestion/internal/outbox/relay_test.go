@@ -285,6 +285,11 @@ func TestRelay_RunPublishesThroughAnOutage(t *testing.T) {
 	waitFor(t, func() bool { return len(pub.published()) == 5 })
 	want = append(want, queue(t, ctx, db, 5, 5)...)
 	waitFor(t, func() bool { return len(pub.published()) == 10 })
+	// Published isn't the end of a batch: the relay then marks the rows in
+	// a transaction on runCtx. Cancelling between the two left rows
+	// unpublished (to be sent again: at-least-once), and this test failed
+	// about 1 run in 15. Wait for the marks too.
+	waitFor(t, func() bool { return unpublished(t, ctx, db) == 0 })
 
 	cancel()
 	select {

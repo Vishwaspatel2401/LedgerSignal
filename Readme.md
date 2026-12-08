@@ -384,7 +384,7 @@ Latest run ([full report](docs/results/berka.md)):
 | Alert load | 0.37 alerts per account per active month; 30% of account-months get one |
 | Accounts flagged at least once | 4,488 of 4,500 |
 | Cross-check | the in-memory rules agree on all 1,056,320 |
-| Speed | 285 transactions/s through Kafka (3 instances); 4.0 ms median to score one |
+| Speed | 741 transactions/s through Kafka (3 instances); 1.4 ms median to score one |
 
 What it shows:
 - **Almost every customer would get an alert.** At 0.37 a month, 99.7% of accounts are flagged
@@ -394,9 +394,11 @@ What it shows:
   and incoming transfers are 26–29% flagged. The amount rule averages money in and out together,
   and Berka accounts get small monthly interest credits and fees, so the average is low and every
   salary-sized deposit looks large. Inflows and outflows need separate baselines.
-- **Long histories make scoring slower.** Berka accounts have a median of 208 transactions, so the
-  history query reads hundreds of rows scattered across the table: 4 ms against 1 ms on IEEE-CIS.
-  A covering index makes it index-only (633 buffer reads down to 11 in a test); not yet applied.
+- **Long histories made scoring slow, and found a consumer bug.** Berka accounts have a median
+  of 208 transactions. The index found an account's rows, but each one was then fetched from the
+  table: 4 ms a score and 285/s. A covering index answers the rules from the index alone: 741/s,
+  same scores ([decision 57](docs/decisions.md)). Re-running it also showed one instance joining
+  late could stop all three consumers in a rebalance; refused commits are now skipped (decision 58).
 
 No licence is stated for the dataset, so only code and aggregate results are published here; the
 data stays outside the repository.

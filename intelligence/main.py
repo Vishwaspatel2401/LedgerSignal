@@ -71,6 +71,11 @@ async def lifespan(app: FastAPI):
         await consumer_task
     except asyncio.CancelledError:
         pass
+    except Exception:
+        # The consumer had already stopped with this error, and
+        # _on_consumer_done logged it then. Re-raising it here only turned
+        # a clean shutdown into "Application shutdown failed".
+        pass
     if enrichment_thread is not None:
         # At most one in-flight Claude call to wait for, which is bounded.
         await asyncio.to_thread(enrichment_thread.join, 30)

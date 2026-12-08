@@ -1,4 +1,4 @@
-"""Unit tests for consumer.handle_message: what happens to one message.
+"""Unit tests for the consumer: what happens to one message, and to its commit.
 
 No Kafka, no database. Each test hands handle_message a fake record and fake
 process / dead_letter / sleep functions, and checks what got called.
@@ -126,3 +126,87 @@ def test_dlq_headers():
     assert headers["dlq.error"].startswith(b"ValueError: boom")
     assert len(headers["dlq.error"]) == consumer.MAX_ERROR_HEADER_CHARS  # truncated
     assert all(isinstance(v, bytes) for v in headers.values())
+
+
+# --- commits refused by a rebalance -------------------------------------------
+# The real-broker version is test_consumer_rebalance.py. Whether a real commit
+# lands inside the rebalance depends on heartbeat timing, so these fakes make
+# sure both refusals are covered every run.
+
+from aiokafka.errors import CommitFailedError, IllegalStateError, KafkaConnectionError  # noqa: E402
+
+
+class FakeConsumer:
+    """Yields the given records; each commit raises the next planned error, if any."""
+
+    def __init__(self, records, commit_errors=()):
+        self._records = list(records)
+        self._errors = list(commit_errors)
+        self.commits = []
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+    def __aiter__(self):
+        return self._iter()
+
+    async def _iter(self):
+        for r in self._records:
+            yield r
+
+    async def commit(self, offsets):
+        error = self._errors.pop(0) if self._errors else None
+        if error:
+            raise error
+        self.commits.append(offsets)
+
+
+class FakeProducer:
+    def __init__(self, **_):
+        pass
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+
+@pytest.mark.parametrize("error", [
+    CommitFailedError("group rebalanced"),
+    IllegalStateError("Partition TopicPartition(...) is not assigned"),
+])
+def test_commit_refused_by_a_rebalance_is_not_fatal(error):
+    fake = FakeConsumer([], commit_errors=[error])
+    assert asyncio.run(consumer.commit(fake, record(b"", offset=3))) is False
+
+
+def test_other_commit_errors_still_stop_the_loop():
+    # A broker that can't be reached isn't a rebalance: stop, and re-read on restart.
+    fake = FakeConsumer([], commit_errors=[KafkaConnectionError("broker down")])
+    with pytest.raises(KafkaConnectionError):
+        asyncio.run(consumer.commit(fake, record(b"", offset=3)))
+
+
+def test_loop_keeps_going_after_refused_commits(monkeypatch):
+    records = [record(valid_event(plaid_transaction_id=f"txn-{i}"), offset=i) for i in range(4)]
+    fake = FakeConsumer(records, commit_errors=[
+        None, CommitFailedError("group rebalanced"), IllegalStateError("not assigned"), None,
+    ])
+    monkeypatch.setattr(consumer, "AIOKafkaConsumer", lambda *a, **k: fake)
+    monkeypatch.setattr(consumer, "AIOKafkaProducer", FakeProducer)
+
+    async def no_topic(*_):
+        pass
+
+    monkeypatch.setattr(consumer, "ensure_topic", no_topic)
+    r = Recorder()
+
+    asyncio.run(consumer.consume_forever(topic="t", dlq_topic="t.dlq", group_id="g",
+                                         bootstrap_servers="x", process=r.process))
+
+    assert r.processed == ["txn-0", "txn-1", "txn-2", "txn-3"]  # none skipped
+    assert [next(iter(c.values())) for c in fake.commits] == [1, 4]  # the two that went through
