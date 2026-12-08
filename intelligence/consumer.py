@@ -23,14 +23,14 @@ from typing import Awaitable, Callable
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
-from sqlalchemy import func
+from sqlalchemy import and_, case, func
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
 
 from . import config
 from .db import SessionLocal
-from .enrichment import enrich_transaction
-from .models import RiskSignal, Transaction
-from .risk_engine import score_transaction
+from .models import RiskSignal
+from .risk_engine import RiskAssessment, score_transaction
 from .schemas import NormalizedTransactionEvent
 
 logger = logging.getLogger(__name__)
@@ -254,49 +254,53 @@ async def _process_in_thread(event: NormalizedTransactionEvent) -> None:
 def _process_event(event: NormalizedTransactionEvent) -> None:
     with SessionLocal() as session:
         assessment = score_transaction(session, event)
-
-        # Phase 6: best-effort Claude enrichment, layered on top of the rule
-        # engine's result above — never blocks or fails this function if it
-        # errors (see enrichment.py's own docstring). Re-queries the
-        # Transaction row rather than threading it through score_transaction,
-        # to avoid changing that function's tested signature for a feature
-        # that's additive to its output, not part of its logic.
-        txn = (
-            session.query(Transaction)
-            .filter(Transaction.plaid_transaction_id == event.plaid_transaction_id)
-            .one()
-        )
-        enrichment = enrich_transaction(txn, assessment)
-
-        # Idempotent upsert — same discipline as Go's ON CONFLICT pattern.
-        # Re-processing the same event (at-least-once delivery means this
-        # can happen, e.g. after a crash before the offset commit) updates
-        # the row instead of erroring or duplicating it.
-        stmt = insert(RiskSignal).values(
-            plaid_transaction_id=event.plaid_transaction_id,
-            risk_score=assessment.score,
-            risk_level=assessment.level,
-            reasons=assessment.reasons,
-            risk_summary=enrichment.summary,
-            income_classification=enrichment.income_classification,
-        )
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[RiskSignal.plaid_transaction_id],
-            set_={
-                "risk_score": assessment.score,
-                "risk_level": assessment.level,
-                "reasons": assessment.reasons,
-                "risk_summary": enrichment.summary,
-                "income_classification": enrichment.income_classification,
-                "updated_at": func.now(),
-            },
-        )
-        session.execute(stmt)
+        save_assessment(session, event.plaid_transaction_id, assessment)
         session.commit()
 
-        logger.info(
-            "scored plaid_transaction_id=%s risk_level=%s risk_score=%s",
-            event.plaid_transaction_id,
-            assessment.level,
-            assessment.score,
-        )
+    logger.info(
+        "scored plaid_transaction_id=%s risk_level=%s risk_score=%s",
+        event.plaid_transaction_id,
+        assessment.level,
+        assessment.score,
+    )
+
+
+def save_assessment(session: Session, plaid_transaction_id: str, assessment: RiskAssessment) -> None:
+    """Upsert the rule-based result. Claude is never called here: the
+    enrichment worker adds the summary later (decision 49), so a slow or
+    dead Claude can't delay or lose a score.
+
+    Idempotent, because at-least-once delivery means the same event can
+    arrive twice. On a repeat:
+      - same score, level and reasons: the existing summary still fits, so
+        it's kept, along with its enrichment state. (Before, a redelivered
+        message overwrote it with NULL whenever enrichment was skipped.)
+      - anything changed: the old summary explains the wrong thing, so it's
+        cleared and the row goes back in the enrichment queue.
+    income_classification is left alone: it describes the transaction, not
+    its risk reasons. The worker refreshes it with the next summary.
+    """
+    stmt = insert(RiskSignal).values(
+        plaid_transaction_id=plaid_transaction_id,
+        risk_score=assessment.score,
+        risk_level=assessment.level,
+        reasons=assessment.reasons,
+    )
+    unchanged = and_(
+        RiskSignal.risk_score == stmt.excluded.risk_score,
+        RiskSignal.risk_level == stmt.excluded.risk_level,
+        RiskSignal.reasons == stmt.excluded.reasons,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[RiskSignal.plaid_transaction_id],
+        set_={
+            "risk_score": stmt.excluded.risk_score,
+            "risk_level": stmt.excluded.risk_level,
+            "reasons": stmt.excluded.reasons,
+            "risk_summary": case((unchanged, RiskSignal.risk_summary), else_=None),
+            "enriched_at": case((unchanged, RiskSignal.enriched_at), else_=None),
+            "enrichment_attempts": case((unchanged, RiskSignal.enrichment_attempts), else_=0),
+            "updated_at": case((unchanged, RiskSignal.updated_at), else_=func.now()),
+        },
+    )
+    session.execute(stmt)

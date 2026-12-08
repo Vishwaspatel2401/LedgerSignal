@@ -1,5 +1,5 @@
 """Tests for the rescore backfill (intelligence/rescore.py)."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from intelligence.models import RiskSignal
@@ -13,6 +13,8 @@ def add_signal(session, plaid_id, score, level, reasons, *, summary="old summary
     session.add(RiskSignal(
         plaid_transaction_id=plaid_id, risk_score=Decimal(score), risk_level=level,
         reasons=reasons, risk_summary=summary, income_classification=income,
+        enriched_at=datetime.now(timezone.utc) if summary else None,
+        enrichment_attempts=1,
     ))
     session.flush()
 
@@ -45,6 +47,7 @@ def test_stale_signal_is_corrected_and_its_summary_cleared(db_session):
     s = signal(db_session, "big")
     assert (s.risk_score, s.risk_level, s.reasons) == CORRECT_BIG
     assert s.risk_summary is None              # explained the old reasons
+    assert (s.enriched_at, s.enrichment_attempts) == (None, 0)  # back in the enrichment queue
     assert s.income_classification == "salary"  # never touched
     assert result.level_changes[("HIGH", "MEDIUM")] == 1
     assert result.summaries_cleared >= 1

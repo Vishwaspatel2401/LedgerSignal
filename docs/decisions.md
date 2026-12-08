@@ -66,6 +66,9 @@ group them by area, so they aren't always in numeric order.
 | 46 | One relay publishes at a time, in outbox order, under an advisory lock | Reliability |
 | 47 | Kafka writes wait for the broker's acknowledgement | Kafka |
 | 48 | Published outbox rows are kept 7 days; unpublished rows are never deleted | Reliability |
+| 49 | Claude enrichment runs after scoring, in its own worker, from a queue in Postgres | Reliability |
+| 50 | Claude calls are bounded: 8s timeout, one retry, and a circuit breaker | Reliability |
+| 51 | An outage costs a row nothing; an unusable answer costs it one of 3 attempts | Reliability |
 
 ---
 
@@ -297,6 +300,11 @@ bulk testing without paying per transaction.
 - The summary isn't yet checked against the rules that actually fired, so it could cite a reason the engine never gave. A faithfulness eval is planned.
 
 **Revisit when:** the faithfulness eval is built, or missing summaries become a user-facing problem.
+
+**Update, Phase 3.2:** "never blocks scoring" wasn't true. Errors were caught, but a *slow* Claude
+wasn't: the call was inline, and the SDK waits up to 10 minutes per attempt. A drill showed the old
+code scoring nothing for 2 minutes per message. Enrichment now runs after scoring (decision 49),
+and missing summaries are retried by a worker, so the first trade-off above is gone too.
 
 ### 13. Natural-language queries use fixed read-only tools, not SQL
 
@@ -942,4 +950,75 @@ table grows, nothing is lost.
 
 **Revisit when:** there's monitoring. The outbox's backlog (count and age of the oldest unpublished
 row) is the metric to alert on.
+
+---
+
+## Claude failures (Phase 3.2)
+
+### 49. Claude enrichment runs after scoring, in its own worker, from a queue in Postgres
+
+**Decision:** the consumer scores each transaction and saves the rule result. It never calls Claude.
+Each new or changed row is saved with `enriched_at = NULL`. An enrichment worker thread in the
+intelligence service takes those rows, highest risk first, asks Claude, and saves the summary. The
+queue is just a column on `risk_signals`, with a partial index on the rows still waiting.
+
+**Why:**
+- Claude was in the hot path. The consumer called it inline, for every message, inside the database session. The SDK's default timeout is 10 minutes with 2 retries, so a hanging Claude stopped all scoring. The drill measured it: the old code scored 0 of 50 transactions in 90 seconds while `/health` reported ok.
+- With the worker, the same outage didn't slow scoring at all: 50 scores in 0.9s, the same as with a healthy Claude. Summaries waited, and drained 4s after Claude came back.
+- The rule score is saved before Claude is even contacted, so it can't be lost to a crash during the call.
+- No database connection is held open while waiting for Claude.
+- A queue in Postgres, not a second Kafka topic: the state that matters ("does this row have a current summary?") is already in the row, and the worker can see when it changes.
+- A redelivered message keeps an existing summary if the score, level and reasons are unchanged. Before, it overwrote the summary with NULL whenever enrichment was skipped (see `bugs.md`).
+- `--drain` runs the same worker by hand for backlogs: after an outage, after adding an API key, or after `rescore`.
+
+**Trade-off:**
+- Summaries arrive a few seconds after the score, not with it.
+- The worker polls (every 2s when idle).
+- With several service instances, two workers could ask Claude about the same row. The guarded update means only one summary is saved; the cost is an occasional duplicate call.
+- Like before, every transaction gets a summary, including LOW ones with no reasons. That's the most expensive part of enrichment and worth revisiting.
+
+**Revisit when:** there's more than one instance (then claim rows with `FOR UPDATE SKIP LOCKED`), or
+Claude cost matters (then enrich only flagged transactions and inflows).
+
+### 50. Claude calls are bounded: 8s timeout, one retry, and a circuit breaker
+
+**Decision:**
+- Each attempt times out after 8 seconds (`CLAUDE_TIMEOUT_SECONDS`), with one SDK retry. The SDK default was 10 minutes and 2 retries.
+- One circuit breaker per process, shared by the enrichment worker and `/query`. Five outage failures in a row open it.
+- While open, no calls are made. After 30 seconds, one trial call goes through. Success closes the breaker; failure reopens it, with the wait doubled each time up to 5 minutes.
+- `/health` reports the breaker state and the enrichment backlog, but stays 200: Claude being down doesn't make the service unhealthy, since scoring still works.
+
+**Why:**
+- A summary takes Haiku a second or two. An answer that hasn't arrived after 8 seconds is an outage, not a slow answer.
+- Without a breaker, every row in a backlog waits out its own timeouts during an outage, and a struggling API gets hit with retries. In the drill, the breaker opened after 10 requests, and Claude got none after that until the trial.
+- A single trial call, with a growing wait, finds recovery quickly without hammering a long outage. Recovery took 4s in the drill.
+- `/query` sharing the breaker means a user gets "Claude is unavailable" at once instead of a spinner.
+
+**Trade-off:** in the worst case a dead Claude costs about 85 seconds before the breaker opens
+(5 calls × 2 attempts × 8s, plus backoff). That's fine now that nothing waits on it. A genuinely slow
+but working Claude (over 8 seconds) would be treated as down.
+
+**Revisit when:** real latency data exists. Then set the timeout from the observed p99, not a guess.
+
+### 51. An outage costs a row nothing; an unusable answer costs it one of 3 attempts
+
+**Decision:** each Claude call ends one of three ways:
+- **OK:** save the summary and income classification.
+- **Unavailable:** timeout, connection error, 429, 5xx/529, or a 401/403/404 (a bad key or model). This feeds the breaker. The worker stops the batch and waits, and the row keeps its place without using an attempt.
+- **Unusable:** Claude answered, but with no usable JSON, or a 400 for this prompt. The breaker counts it as a success (Claude is up). The row uses one attempt; after 3, it's left without a summary.
+
+A summary is only saved if the row still has the same score, level and reasons it was written for.
+If the consumer or `rescore` changed them meanwhile, the answer is thrown away and the row stays
+queued.
+
+**Why:**
+- An outage isn't the row's fault. Charging it attempts would make a long outage permanently skip rows.
+- A bad answer to a specific prompt may repeat forever. A limit stops one row from wasting calls.
+- Counting bad answers as breaker failures would open the breaker while Claude is perfectly healthy.
+- Without the guard, a summary of old reasons could be saved next to new ones. That's the same "explanation contradicts the data" problem `rescore` was built to prevent (decision 40). The guard compares reasons too, not just score and level, because different reasons can give the same score (a 6x amount and velocity plus a new category are both 40, MEDIUM).
+
+**Trade-off:** a 401 (bad key) is treated as an outage, so a misconfigured key shows up as an open
+breaker in `/health` and logs rather than failing loudly at startup.
+
+**Revisit when:** there are real bad-answer rates to look at. Then decide whether 3 attempts is right.
 

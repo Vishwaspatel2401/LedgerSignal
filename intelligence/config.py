@@ -32,3 +32,10 @@ KAFKA_DLQ_REPLAY_GROUP_ID = os.environ.get("KAFKA_DLQ_REPLAY_GROUP_ID", "intelli
 # enrichment gracefully instead, so the rule-based scoring path (Phase 5)
 # keeps working even before this is configured.
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+
+# Per-attempt limit on a Claude call. The SDK's default is 10 minutes. A
+# summary takes Haiku a second or two, so anything past this is an outage,
+# not a slow answer. Combined with one SDK retry, a dead Claude costs at
+# most about twice this per call, and the circuit breaker stops the calls
+# after 5 of those in a row.
+CLAUDE_TIMEOUT_SECONDS = float(os.environ.get("CLAUDE_TIMEOUT_SECONDS", "8"))

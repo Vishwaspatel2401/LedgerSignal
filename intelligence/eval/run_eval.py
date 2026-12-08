@@ -7,41 +7,55 @@ Run from the repo root (same convention as main.py / mcp_server.py):
 
     intelligence/venv/bin/python -m intelligence.eval.run_eval
 
-Deliberately calls enrich_transaction directly against LabeledExample
-objects rather than real Transaction rows pulled from Postgres — Python's
-duck typing means enrich_transaction doesn't care that a LabeledExample
-isn't a SQLAlchemy model, only that it has the same four attributes
-(merchant_name, category, amount, transaction_date) the prompt reads. No
-database, no Kafka, no other service needs to be running to use this.
+Calls the same Enricher the worker uses, on LabeledExample objects turned
+into EnrichmentInputs, rather than real rows from Postgres. No database,
+Kafka or other service needs to be running.
+
+If Claude is unavailable for an example (timeout, 429, open breaker), that
+example is reported as "not measured", not counted as a wrong answer:
+an outage says nothing about accuracy.
 """
-from .. import config
-from ..enrichment import enrich_transaction
-from ..risk_engine import RiskAssessment
+from datetime import date
+from decimal import Decimal
+
+from ..enrichment import EnrichmentInput, Enricher, Outcome, make_client
 from .labeled_examples import EXAMPLES, LabeledExample
 
-# A neutral, empty risk assessment — this suite measures income
-# classification accuracy specifically, not risk-summary quality, so every
-# example is run as if it triggered no rules at all.
-_NEUTRAL_ASSESSMENT = RiskAssessment(score=0, level="LOW", reasons=[])
 
-
-def _classify(example: LabeledExample) -> str | None:
-    result = enrich_transaction(example, _NEUTRAL_ASSESSMENT)
-    return result.income_classification
+def _input(example: LabeledExample) -> EnrichmentInput:
+    # A neutral, empty risk assessment: this suite measures income
+    # classification, not risk-summary quality, so every example is run as
+    # if it triggered no rules at all.
+    return EnrichmentInput(
+        plaid_transaction_id=example.plaid_transaction_id,
+        merchant_name=example.merchant_name,
+        category=example.category,
+        amount=Decimal(str(example.amount)),
+        transaction_date=date.fromisoformat(example.transaction_date),
+        risk_level="LOW",
+        risk_score=Decimal("0"),
+        reasons=[],
+    )
 
 
 def main() -> None:
-    if not config.ANTHROPIC_API_KEY:
+    client = make_client()
+    if client is None:
         print(
-            "ANTHROPIC_API_KEY isn't set in intelligence/.env — enrich_transaction\n"
-            "would just skip every example and report 0% accuracy, which isn't a real\n"
-            "measurement. Add a key first, then run this again."
+            "ANTHROPIC_API_KEY isn't set in intelligence/.env, so there's nothing to\n"
+            "measure. Add a key first, then run this again."
         )
         return
+    enricher = Enricher(client)
 
     rows = []
+    not_measured = []
     for example in EXAMPLES:
-        predicted = _classify(example)
+        result = enricher.enrich(_input(example))
+        if result.outcome is Outcome.UNAVAILABLE:
+            not_measured.append((example, result.error))
+            continue
+        predicted = result.income_classification
         correct = predicted == example.expected_income_classification
         rows.append((example, predicted, correct))
 
@@ -67,6 +81,11 @@ def main() -> None:
     print(f"Overall accuracy:        {accuracy(rows)}")
     print(f"Real Sandbox data only:  {accuracy(real_rows)}  <- the only claim backed by real usage")
     print(f"Synthetic examples only: {accuracy(synthetic_rows)}  <- hand-crafted, covers salary/gig_income")
+
+    if not_measured:
+        print(f"Not measured (Claude unavailable): {len(not_measured)} of {len(EXAMPLES)}")
+        for example, error in not_measured:
+            print(f"  {example.merchant_name}: {error}")
 
     print("\nPer-category breakdown:")
     categories = sorted({e.expected_income_classification for e, _, _ in rows})

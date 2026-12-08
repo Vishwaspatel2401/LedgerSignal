@@ -6,7 +6,7 @@ per-service choice matching the polyglot architecture's own rationale
 """
 import uuid
 
-from sqlalchemy import Boolean, Column, Date, DateTime, Numeric, String, func
+from sqlalchemy import Boolean, Column, Date, DateTime, Integer, Numeric, String, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from .db import Base
@@ -77,5 +77,10 @@ class RiskSignal(Base):
     # they're re-enriched.
     risk_summary = Column(String)
     income_classification = Column(String)
+    # Migration 000008. The enrichment worker's queue: NULL enriched_at means
+    # the row still needs a summary. enrichment_attempts counts unusable
+    # answers from Claude (not outages); the worker gives up at 3.
+    enriched_at = Column(DateTime(timezone=True))
+    enrichment_attempts = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now())

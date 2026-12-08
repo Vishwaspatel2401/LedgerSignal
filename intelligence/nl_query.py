@@ -19,9 +19,12 @@ from datetime import date
 import anthropic
 from sqlalchemy.orm import Session
 
-from . import config, queries
+from . import queries
+from .enrichment import claude_breaker, make_client
 
 logger = logging.getLogger(__name__)
+
+CLAUDE_UNAVAILABLE = "Claude is unavailable right now, so I can't answer questions. Please try again in a minute."
 
 MODEL = "claude-haiku-4-5-20251001"
 MAX_TOOL_ROUNDS = 5  # a safety cap — never loop forever if Claude keeps asking for tools
@@ -103,20 +106,34 @@ def answer_question(session: Session, question: str) -> str:
     """Runs the ask-Claude / maybe-call-a-tool / ask-again loop until Claude
     replies with plain text instead of another tool request, or the round
     cap is hit. Returns a plain-English answer either way."""
-    if not config.ANTHROPIC_API_KEY:
+    client = make_client()
+    if client is None:
         return "The NL query interface needs ANTHROPIC_API_KEY set in intelligence/.env."
 
-    client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
     messages = [{"role": "user", "content": question}]
 
     for _ in range(MAX_TOOL_ROUNDS):
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=1024,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        )
+        # Same breaker as the enrichment worker: if Claude is known to be
+        # down, answer at once instead of making the user wait out timeouts.
+        if not claude_breaker.allow():
+            return CLAUDE_UNAVAILABLE
+        try:
+            response = client.messages.create(
+                model=MODEL,
+                max_tokens=1024,
+                system=SYSTEM_PROMPT,
+                tools=TOOLS,
+                messages=messages,
+            )
+        except anthropic.APIConnectionError:
+            claude_breaker.record_failure()
+            return CLAUDE_UNAVAILABLE
+        except anthropic.APIStatusError as exc:
+            if exc.status_code in (408, 429) or exc.status_code >= 500:
+                claude_breaker.record_failure()
+                return CLAUDE_UNAVAILABLE
+            raise
+        claude_breaker.record_success()
 
         # Claude's reply becomes the next "assistant" turn in the conversation,
         # whether it's a final answer or a tool request — the API needs the
