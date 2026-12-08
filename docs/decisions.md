@@ -1,0 +1,452 @@
+# Design decisions
+
+The choices that shaped LedgerSignal, what each one costs, and when it should be revisited.
+Newest decisions are added as they're made. Bugs and their fixes live in `bugs.md`; known
+limits of things that work today live in `caveats.md`.
+
+Each entry has the same parts:
+
+- **Decision:** what we chose.
+- **Why:** the reason.
+- **Trade-off:** what it costs, or what we gave up.
+- **Revisit when:** the signal that would make us choose differently.
+
+The numbers are permanent IDs, so other docs can refer to "decision 15". The sections below
+group them by area, so they aren't always in numeric order.
+
+## Index
+
+| # | Decision | Area |
+|---|---|---|
+| 1 | Go for ingestion, Python for intelligence | Architecture |
+| 2 | Kafka is the only channel between the services | Architecture |
+| 3 | Redpanda in Docker as the Kafka broker | Infrastructure |
+| 4 | Partition the topic by `account_id` | Kafka |
+| 5 | One shared Postgres, with per-service table ownership | Data |
+| 6 | Postgres is the source of truth; the event is a trigger | Data |
+| 7 | Idempotent upserts keyed on `plaid_transaction_id` | Data |
+| 8 | Encrypt Plaid access tokens in the application | Security |
+| 9 | Rate limit the webhook before verifying its signature | Security |
+| 10 | Webhook work goes through an in-memory worker pool | Ingestion |
+| 11 | Rule-based risk engine, relative to each account's history | Risk |
+| 12 | Claude enrichment is best-effort and never blocks scoring | Risk |
+| 13 | Natural-language queries use fixed read-only tools, not SQL | Risk |
+| 14 | Migrations are embedded in the Go binary and run on startup | Infrastructure |
+| 15 | Money travels as a two-decimal string | Event contract |
+| 16 | One JSON Schema plus contract tests, not a schema registry | Event contract |
+| 17 | Strict consumer: unknown fields are rejected | Event contract |
+| 18 | `schema_version` inside every message | Event contract |
+| 19 | `pending_transaction_id` is `null` when absent, not `""` | Event contract |
+| 20 | The event timestamp is the transaction's date | Event contract |
+| 21 | Publish to Kafka after the database write, without an outbox (for now) | Reliability |
+| 22 | CI runs integration tests against a real Redpanda | CI |
+| 23 | `main` is protected: pull requests, green checks, squash merge | CI |
+| 24 | Pin infrastructure image versions | Infrastructure |
+| 25 | Removed transactions are soft-deleted | Transactions sync |
+| 26 | No foreign key on `pending_transaction_id` | Transactions sync |
+
+---
+
+## Architecture and infrastructure
+
+### 1. Go for ingestion, Python for intelligence
+
+**Decision:** Two services in two languages. Go links accounts, handles webhooks, syncs and
+publishes. Python consumes events, scores risk and calls Claude.
+
+**Why:**
+- Go suits the ingestion path: goroutines for the worker pool, a single static binary, and fast cold starts.
+- Python has the strongest ecosystem for the LLM and data side: the Anthropic SDK, pydantic, and later forecasting libraries.
+- Splitting along that line also keeps the slow, LLM-dependent work out of the webhook path (see 2).
+
+**Trade-off:** Two toolchains, two dependency sets, two CI jobs, and an event contract that can drift
+between languages (mitigated by 16). At this project's scale, one language would work. The split is
+justified by the isolation it gives the webhook path and by matching each side to its ecosystem,
+not by raw performance.
+
+**Revisit when:** the Python side stops needing Python-specific libraries, or the cost of
+keeping two services in step outweighs the isolation.
+
+### 2. Kafka is the only channel between the services
+
+**Decision:** Go never calls Python. Go publishes one event per transaction; Python consumes them.
+
+**Why:** Ingestion is latency-sensitive (Plaid expects a quick webhook response), while enrichment
+waits on Claude. A direct call would make every webhook wait on the slowest dependency. With a
+topic in between, Go's job ends at publish. If Python is slow or down, events queue and nothing
+upstream breaks. Replays come for free, by resetting the consumer group's offset.
+
+**Trade-off:**
+- One more piece of infrastructure to run.
+- Results are eventually consistent: a transaction is stored before it's scored.
+- Failure handling moves into the consumer, which needs a dead-letter topic and careful offset commits (Phase 1, Step 3).
+
+**Revisit when:** never for this shape of workload. It's the core of the design.
+
+### 3. Redpanda in Docker as the Kafka broker
+
+**Decision:** Run Redpanda locally rather than Apache Kafka, and only in Docker, never natively.
+
+**Why:** Redpanda speaks the Kafka protocol, is one container with no ZooKeeper or KRaft setup, and
+starts in seconds, including in CI. The Go and Python clients are standard Kafka clients, so
+nothing is tied to Redpanda.
+
+**Trade-off:** It isn't byte-for-byte Apache Kafka. Behaviour at the edges (configs, admin APIs)
+can differ, so anything relying on Kafka-specific tuning would need checking against real Kafka.
+
+**Revisit when:** deploying to a managed Kafka service. Only the broker address should change.
+
+### 4. Partition the topic by `account_id`
+
+**Decision:** Every event is keyed by `account_id`, and the producer uses a hash balancer.
+
+**Why:** Kafka only guarantees order within a partition. Hashing by account means all of one
+account's events land on the same partition, so they're processed in order. That matters
+for rules that depend on an account's history, and for a pending transaction being followed by
+its posted one.
+
+**Trade-off:**
+- No ordering across accounts. That's not needed today, but anything cross-account (for example, a rule spanning several items) can't rely on it.
+- A very busy account makes its partition "hot".
+
+**Revisit when:** a rule needs ordering across accounts (key by user or item instead), or one
+partition's lag stands out.
+
+### 5. One shared Postgres, with per-service table ownership
+
+**Decision:** Both services use one database. Go writes `items` and `transactions`; Python writes
+`risk_signals`; both write `audit_log`.
+
+**Why:** It's simpler to run and lets the risk engine query an account's history directly.
+Clear write ownership keeps most of the coupling problems of a shared database away.
+
+**Trade-off:**
+- Python reads Go's tables, so a Go schema change can break Python without any event-contract change.
+- Both services currently connect as the same database user, so "ownership" is a convention, not something the database enforces.
+
+**Revisit when:** adding least-privilege database users (planned), which turns the ownership rule
+into real permissions. Splitting databases would only be worth it if the services were owned by
+different teams.
+
+### 6. Postgres is the source of truth; the event is a trigger
+
+**Decision:** The risk engine looks the transaction up in Postgres by `plaid_transaction_id`
+rather than relying only on the event's contents.
+
+**Why:** Normalisation (merchant name, category) lives in Go. Re-deriving it in Python from
+`raw_payload` would duplicate that logic in a second language. Go saves the row before it publishes,
+so the row always exists when the event arrives.
+
+**Trade-off:**
+- One extra query per event.
+- An ordering dependency: Go must commit before publishing. If that ever flips, the engine raises an error rather than scoring against nothing, which is a deliberate loud failure.
+
+**Revisit when:** the event needs to be enough on its own, for example for a consumer with no
+database access.
+
+### 7. Idempotent upserts keyed on `plaid_transaction_id`
+
+**Decision:** `transactions` and `risk_signals` both have a unique `plaid_transaction_id`, and every
+write is an `INSERT ... ON CONFLICT DO UPDATE`.
+
+**Why:** Plaid can deliver a webhook more than once, Kafka delivers at least once, and replays are a
+feature. With upserts, processing the same thing twice gives the same result instead of a
+duplicate or an error.
+
+**Trade-off:** The last write wins, and the old values are overwritten. There's no history of how a
+transaction changed over time.
+
+**Revisit when:** history of changes matters, for example to audit why a risk score changed. That
+would mean an append-only history table alongside the current-state row.
+
+### 14. Migrations are embedded in the Go binary and run on startup
+
+**Decision:** SQL migrations are compiled into the Go binary and applied with golang-migrate every
+time the service starts.
+
+**Why:** There's no separate migration step to forget, and the code and schema always ship together.
+golang-migrate takes a Postgres advisory lock, so two instances starting at once won't both
+migrate.
+
+**Trade-off:**
+- The ingestion service's database user needs permission to change the schema, which conflicts with least privilege.
+- A bad migration blocks the service from starting.
+
+**Revisit when:** adding least-privilege users or deploying more than one instance. Then
+migrations become a separate deploy step with their own privileged user.
+
+### 24. Pin infrastructure image versions
+
+**Decision:** The Redpanda image is pinned to `v26.2.2` instead of `latest`.
+
+**Why:** `latest` can change between two runs with no code change, and CI uses the same compose
+file. A pinned version means a failure points at our code, not at a silent upgrade.
+
+**Trade-off:** Upgrades become a deliberate change that someone has to make.
+
+**Revisit when:** a newer version has a fix or feature we need. Bump it in one commit, with CI
+green.
+
+---
+
+## Security
+
+### 8. Encrypt Plaid access tokens in the application
+
+**Decision:** Access tokens are encrypted with AES-256-GCM in Go before they reach Postgres. The
+Python ORM has no mapping for that column at all.
+
+**Why:** An access token is a standing credential to someone's bank data. Encrypting in the
+application means a database dump, backup or SQL-injection read doesn't expose usable tokens.
+Leaving the column out of Python's model means Python can't leak a field it was never told about.
+GCM also detects tampering, not just reading.
+
+**Trade-off:** The key comes from an environment variable, so whoever has the key and the database
+has the tokens. There's no key rotation yet.
+
+**Revisit when:** deploying. The key should move to a secrets manager or KMS, with a versioned key ID
+stored next to each ciphertext so it can be rotated.
+
+### 9. Rate limit the webhook before verifying its signature
+
+**Decision:** The token-bucket rate limiter (a burst of 10, refilling at 2 per second) runs before
+JWT signature verification, on the webhook route only. Rejections are written to `audit_log`.
+
+**Why:** Verification costs a key fetch and a JWT check. Limiting first means a flood is dropped
+cheaply before it costs anything or reaches the worker queue.
+
+**Trade-off:**
+- A genuine burst from Plaid above the limit would be rejected. Plaid retries, so it's delayed, not lost.
+- The limit is per process, so several instances would each allow their own burst.
+
+**Revisit when:** running more than one instance (move the limit to a shared store or the load
+balancer), or if real Plaid traffic gets rejected.
+
+---
+
+## Ingestion and risk
+
+### 10. Webhook work goes through an in-memory worker pool
+
+**Decision:** The webhook handler queues a job on a buffered Go channel and returns `200`
+immediately. A fixed pool of goroutines runs the syncs, retrying with exponential backoff.
+
+**Why:** Plaid expects a fast response. Doing the sync inside the request would tie the response
+time to Plaid's API, the database and Kafka. Retries with backoff cover temporary failures in any of
+them.
+
+**Trade-off:** The queue lives in memory. If the process dies with jobs waiting, they're gone. The
+next webhook or a manual sync recovers the data (the sync cursor makes that safe), but nothing
+records that a job was lost.
+
+**Revisit when:** lost jobs matter. A durable queue (a jobs table, or a Kafka topic) would fix it.
+
+### 11. Rule-based risk engine, relative to each account's history
+
+**Decision:** Three explainable rules, judged against the account's own past rather than global
+thresholds:
+- a large amount (5x or 3x the account's average)
+- a burst of transactions on the same day
+- a first-ever category
+
+**Why:** There are no labels to train on, since Sandbox has no ground truth. Rules can be explained,
+tested and reviewed, and every flag comes with its reasons. Judging against the account's own
+history avoids treating a $2,000 rent payment as unusual for everyone.
+
+**Trade-off:**
+- The thresholds and weights are hand-picked, not learned.
+- A new account has little history, so its average is noisy (the cold-start problem).
+- The false-positive rate hasn't been measured yet.
+
+**Revisit when:** labelled data exists (the fixturebank personas plan provides it). Measure
+precision and false-positive rate first, then consider learned weights.
+
+### 12. Claude enrichment is best-effort and never blocks scoring
+
+**Decision:** The rule engine's score is stored regardless. Claude's plain-English summary and income
+classification are added on top. If the API errors, or there's no API key, enrichment returns nothing
+and processing continues.
+
+**Why:** The score must not depend on an external API being up. Making the key optional also allows
+bulk testing without paying per transaction.
+
+**Trade-off:**
+- Summaries can be missing, and nothing retries them later.
+- The summary isn't yet checked against the rules that actually fired, so it could cite a reason the engine never gave. A faithfulness eval is planned.
+
+**Revisit when:** the faithfulness eval is built, or missing summaries become a user-facing problem.
+
+### 13. Natural-language queries use fixed read-only tools, not SQL
+
+**Decision:** `/query` gives Claude a fixed set of read-only query functions (tool use) and caps the
+loop at 5 rounds. Claude never sees or writes SQL.
+
+**Why:** It removes SQL injection by the model and accidental writes completely, keeps queries
+predictable, and the same functions back the MCP server.
+
+**Trade-off:** It can only answer questions the tools cover. A new kind of question means writing a
+new tool.
+
+**Revisit when:** users regularly ask questions the tools can't answer.
+
+---
+
+## Event contract (Phase 1)
+
+### 15. Money travels as a two-decimal string
+
+**Decision:** The event's `amount` is a string such as `"42.10"`, with a separate `currency`. Go
+converts Plaid's `float64` exactly once, at the boundary, using `shopspring/decimal`. Python
+parses it as `Decimal`, and a validator rejects numbers outright.
+
+**Why:** Floats can't store most decimal amounts exactly (`0.1 + 0.2 = 0.30000000000000004`), and
+the errors build up in sums and averages. A string carries the exact value, matches Postgres
+`NUMERIC(12,2)`, and is readable in logs.
+
+**Trade-off:**
+- Every consumer has to parse the string. A JavaScript consumer must not run it through `Number()`.
+- The alternative, integer minor units (`4210` cents), is equally exact but needs a per-currency exponent: JPY has 0 decimal places and BHD has 3.
+- We still start from Plaid's `float64`. Rounding to 2 places at the boundary is correct for the currencies Plaid returns, but it's a conversion, not a lossless pass-through.
+
+**Revisit when:** supporting currencies that don't use 2 decimal places. Then switch to minor units
+plus an exponent.
+
+### 16. One JSON Schema plus contract tests, not a schema registry
+
+**Decision:** `schemas/normalized_transaction_event.v2.json` is the single definition. Go and Python
+each test their model against it and against one shared fixture.
+
+**Why:** It catches drift between the languages in CI, with no extra infrastructure. The Python test
+also checks that the model's field names exactly equal the schema's properties.
+
+**Trade-off:**
+- Nothing enforces the schema at runtime, on the wire. It only holds as long as the tests run.
+- There's no automatic check that a new version is compatible with the old one.
+
+**Revisit when:** more producers or consumers appear, or more teams own them. A schema registry
+(Avro or Protobuf) adds runtime enforcement and compatibility rules.
+
+### 17. Strict consumer: unknown fields are rejected
+
+**Decision:** The schema has `additionalProperties: false`, and the pydantic model uses
+`extra="forbid"`.
+
+**Why:** A misspelt or leftover field, such as the old `normalized_amount`, fails loudly instead of
+being silently ignored.
+
+**Trade-off:** Adding a field needs the consumer deployed first, then the producer. A "tolerant
+reader" that ignores unknown fields would allow either order but would hide mistakes.
+
+**Revisit when:** independent deploys of producer and consumer become routine. Then relax to
+ignoring unknown fields, and rely on `schema_version` for breaking changes.
+
+### 18. `schema_version` inside every message
+
+**Decision:** Every event carries `"schema_version": 2`.
+
+**Why:** Old v1 messages are still on the topic. The version lets a consumer recognise what it's
+reading and route anything it can't handle (to the dead-letter topic, from Step 3) instead of
+guessing.
+
+**Trade-off:** It adds a few bytes per message, and a version number only helps if consumers act on it.
+
+### 19. `pending_transaction_id` is `null` when absent, not `""`
+
+**Decision:** The Go field is a `*string`, so a missing value is sent as JSON `null`. The schema
+allows `string` or `null`.
+
+**Why:** An empty string and "no value" are different things. `null` can't be mistaken for an ID.
+
+**Trade-off:** Go code must check for `nil` before dereferencing.
+
+### 20. The event timestamp is the transaction's date
+
+**Decision:** `timestamp` is when the transaction happened, not when the event was published.
+
+**Why:** Risk rules (same-day velocity, history) care about when money moved. Publish time is
+already recorded by Kafka on every message.
+
+**Trade-off:** Plaid's `date` has no time of day, so the timestamp is midnight UTC. Sorting by time
+within a single day means nothing.
+
+**Revisit when:** using Plaid's `datetime` field where the bank provides one.
+
+### 21. Publish to Kafka after the database write, without an outbox (for now)
+
+**Decision:** Go commits the transaction to Postgres, then publishes the event. If publishing fails,
+the worker retries the whole sync.
+
+**Why:** It's simple, and upserts make the retry safe.
+
+**Trade-off:** This is the dual-write problem. If the process crashes after the commit but before the
+publish, the database is right but Python never hears about the change, and nothing records that an
+event is missing.
+
+**Revisit when:** Phase 2. Use a transactional outbox: write the event to an `outbox` table in the
+same database transaction, and have a relay publish from that table.
+
+---
+
+## CI and workflow (Phase 1)
+
+### 22. CI runs integration tests against a real Redpanda
+
+**Decision:** CI starts Redpanda with the same `docker-compose.yml` used locally. The Kafka tests
+create their own 3-partition topic, and in CI (`CI=true`) a missing broker fails the run instead of
+skipping.
+
+**Why:**
+- A skipped test looks green while testing nothing.
+- Using the same compose file means CI and laptops can't drift apart.
+- With only one partition, the partitioning test would pass even if partitioning were broken.
+
+**Trade-off:** The Go job takes about 40 seconds instead of about 15, and depends on Docker being
+available on the runner.
+
+### 23. `main` is protected: pull requests, green checks, squash merge
+
+**Decision:** A ruleset on `main` requires:
+- a pull request
+- all three CI checks passing
+- squash merge only, with a linear history
+- no force pushes or deletion
+
+Required approvals are set to 0.
+
+**Why:** A broken build reached `main` once, because the full test suite wasn't run before merging
+(see `bugs.md`). With this rule, a red build can't be merged at all. Squash merging keeps one commit
+per change.
+
+**Trade-off:**
+- Even small fixes need a branch and a pull request.
+- Zero approvals means no second reviewer. This is a solo project, and GitHub doesn't allow approving your own pull request.
+
+**Revisit when:** a second contributor joins. Then require 1 approval.
+
+---
+
+## Transactions sync (Phase 1, Step 2)
+
+### 25. Removed transactions are soft-deleted
+
+**Decision:** When Plaid lists a transaction in `removed`, we set `transactions.removed_at` instead of
+deleting the row.
+
+**Why:** A `risk_signals` row points at each transaction. Deleting would leave that pointing at nothing, and it would erase history: "this was pending, then disappeared". Marking keeps the audit trail, and queries just add `WHERE removed_at IS NULL`. This is called a soft delete.
+
+**Trade-off:**
+- Every read of live data must remember the filter. Forgetting it double-counts pending and posted transactions. Tests need to cover the queries that compute totals and averages.
+- Removed rows keep taking up space.
+
+**Revisit when:** the number of removed rows is large enough to matter. Then archive them, or add a
+partial index on live rows.
+
+### 26. No foreign key on `pending_transaction_id`
+
+**Decision:** `transactions.pending_transaction_id` is a plain text column, with no reference to
+`transactions(plaid_transaction_id)`.
+
+**Why:** We may never have stored the pending transaction. For example, if a coffee was pending and posted between two syncs, we only ever see the posted one. A foreign key would then reject a perfectly valid row.
+
+**Trade-off:** The database can't guarantee the link points at a real row. Code that follows it must
+handle "not found".
