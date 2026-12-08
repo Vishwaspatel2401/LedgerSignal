@@ -1,0 +1,180 @@
+"""The real-data evaluation: dataset conversion, the reference rules, metrics.
+
+The full replay needs the 124 MB Kaggle zip, so it isn't run here. These
+tests pin down the pieces it's built from, with tiny made-up inputs.
+"""
+import csv
+import io
+import uuid
+import zipfile
+from datetime import date, timedelta
+from decimal import Decimal
+
+from intelligence.eval import ieee_cis, reference_rules
+from intelligence.eval.metrics import confusion
+from intelligence.eval.replay import event_for
+from intelligence.models import Transaction
+from intelligence.risk_engine import score_transaction_id
+from intelligence.schemas import NormalizedTransactionEvent
+
+HEADER = ["TransactionID", "isFraud", "TransactionDT", "TransactionAmt", "ProductCD", "card1", "addr1", "D1"]
+
+
+def row(**overrides):
+    base = {"TransactionID": "2987000", "isFraud": "0", "TransactionDT": "86400",
+            "TransactionAmt": "68.5", "ProductCD": "W", "card1": "13926", "addr1": "315.0", "D1": "14.0"}
+    return {**base, **overrides}
+
+
+# --- ieee_cis ----------------------------------------------------------------
+
+def test_converts_a_row():
+    txn, fraud = ieee_cis.to_transaction(row(TransactionDT=str(10 * 86400 + 3600)))
+
+    assert txn.plaid_transaction_id == "ieee-2987000"
+    assert txn.amount == Decimal("68.50")
+    assert txn.category == "W"
+    assert txn.day == ieee_cis.START_DATE + timedelta(days=10)
+    # card start day = transaction day (10) - D1 (14)
+    assert txn.account_id == "ieee:13926:315:-4"
+    assert fraud is False
+
+
+def test_same_card_on_later_days_stays_one_account():
+    # D1 grows by one per day, so day - D1 stays the same: one customer.
+    a, _ = ieee_cis.to_transaction(row(TransactionDT=str(20 * 86400), D1="30.0"))
+    b, _ = ieee_cis.to_transaction(row(TransactionDT=str(25 * 86400), D1="35.0"))
+    assert a.account_id == b.account_id
+
+
+def test_missing_address_or_card_start_is_kept_not_dropped():
+    txn, _ = ieee_cis.to_transaction(row(addr1="", D1=""))
+    assert txn.account_id == "ieee:13926:na:na"
+
+
+def test_amount_is_rounded_to_cents():
+    txn, _ = ieee_cis.to_transaction(row(TransactionAmt="57.955"))
+    assert txn.amount == Decimal("57.96")
+
+
+def test_label_is_returned_but_never_stored_with_the_transaction():
+    txn, fraud = ieee_cis.to_transaction(row(isFraud="1"))
+    assert fraud is True
+    assert "isFraud" not in txn.raw
+    assert "isFraud" not in str(event_for(txn))
+
+
+def test_reads_straight_from_the_zip(tmp_path):
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=HEADER)
+    writer.writeheader()
+    for i in range(5):
+        writer.writerow(row(TransactionID=str(i), isFraud=str(i % 2)))
+    path = tmp_path / "ieee.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(ieee_cis.MEMBER, out.getvalue())
+
+    rows = list(ieee_cis.read(str(path), limit=3))
+
+    assert [t.plaid_transaction_id for t, _ in rows] == ["ieee-0", "ieee-1", "ieee-2"]
+    assert [fraud for _, fraud in rows] == [False, True, False]
+
+
+def test_published_event_passes_the_v2_contract():
+    txn, _ = ieee_cis.to_transaction(row())
+    event = NormalizedTransactionEvent.model_validate(event_for(txn))
+    assert event.amount == Decimal("68.50")
+    assert event.timestamp.date() == txn.day
+
+
+# --- reference rules vs the real engine --------------------------------------
+
+D = date(2018, 1, 10)
+
+
+def eval_txn(pid, amount, day, account="acct-a", category="W"):
+    return ieee_cis.EvalTransaction(pid, account, Decimal(amount), "USD", category, day, {})
+
+
+# Each scenario is one rule (or a boundary of one).
+SCENARIO = [
+    # acct-a: average 10.00 over two earlier days.
+    eval_txn("a-1", "10.00", D - timedelta(days=2)),
+    eval_txn("a-2", "10.00", D - timedelta(days=1)),
+    eval_txn("a-exactly-3x", "30.00", D),               # medium amount, boundary
+    eval_txn("a-exactly-5x", "50.00", D, category="C"),  # high amount + new category
+    # acct-b: five on one day -> velocity for all five; the first day also
+    # means "new category" for each.
+    *[eval_txn(f"b-{i}", "5.00", D, account="acct-b") for i in range(5)],
+    # acct-c: one day earlier than a big same-day purchase, which must not
+    # count in the average.
+    eval_txn("c-1", "20.00", D - timedelta(days=1), account="acct-c"),
+    eval_txn("c-huge", "9000.00", D, account="acct-c"),
+    eval_txn("c-target", "59.99", D, account="acct-c"),  # just under 3x
+    # acct-d: the case the full replay found (ieee-3358868). 34.00 over 6
+    # transactions averages 5.666..., and 17.00 is exactly 3x that. Dividing
+    # by Postgres's rounded average gave 2.99999999999999998x: not flagged.
+    *[eval_txn(f"d-{i}", amt, D - timedelta(days=1), account="acct-d")
+      for i, amt in enumerate(["4.00", "5.00", "5.00", "6.00", "6.00", "8.00"])],
+    eval_txn("d-exactly-3x-repeating", "17.00", D, account="acct-d"),
+]
+
+
+def test_reference_rules_agree_with_the_engine(db_session):
+    for t in SCENARIO:
+        db_session.add(Transaction(
+            id=uuid.uuid4(), item_id="item-1", account_id=t.account_id,
+            plaid_transaction_id=t.plaid_transaction_id, raw_payload={}, amount=t.amount,
+            iso_currency_code="USD", category=t.category, transaction_date=t.day, pending=False,
+        ))
+    db_session.flush()
+
+    reference = reference_rules.score_all(SCENARIO)
+
+    for t in SCENARIO:
+        engine = score_transaction_id(db_session, t.plaid_transaction_id)
+        expected = reference[t.plaid_transaction_id]
+        assert (engine.score, engine.level) == (expected.score, expected.level), t.plaid_transaction_id
+        assert reference_rules.rules_in(engine.score, engine.reasons) == expected.rules, t.plaid_transaction_id
+
+
+def test_reference_rules_scenario_results():
+    # The agreement test above only proves both sides match. This pins what
+    # they match on, so a bug shared by both still fails here.
+    r = reference_rules.score_all(SCENARIO)
+    R = reference_rules
+
+    assert r["a-1"].rules == {R.NEW_CATEGORY} and r["a-1"].level == "LOW"
+    assert r["a-exactly-3x"].rules == {R.AMOUNT_MEDIUM} and r["a-exactly-3x"].level == "MEDIUM"
+    assert r["a-exactly-5x"].rules == {R.AMOUNT_HIGH, R.NEW_CATEGORY} and r["a-exactly-5x"].level == "HIGH"
+    assert r["b-0"].rules == {R.VELOCITY, R.NEW_CATEGORY} and r["b-0"].score == 40
+    assert r["c-huge"].rules == {R.AMOUNT_HIGH}
+    assert r["c-target"].rules == set()  # 59.99 / 20.00 < 3; the same-day 9000 isn't history
+    assert r["d-exactly-3x-repeating"].rules == {R.AMOUNT_MEDIUM}
+
+
+def test_account_definition_changes_the_answer():
+    # Two customers sharing a card1-like key look like one busy account.
+    txns = [eval_txn(f"x-{i}", "5.00", D, account=f"acct-{i % 2}") for i in range(6)]
+    separate = reference_rules.score_all(txns)
+    merged = reference_rules.score_all(txns, lambda t: "same")
+    assert all(reference_rules.VELOCITY not in separate[t.plaid_transaction_id].rules for t in txns)
+    assert all(reference_rules.VELOCITY in merged[t.plaid_transaction_id].rules for t in txns)
+
+
+# --- metrics -----------------------------------------------------------------
+
+def test_confusion_numbers():
+    # flagged: 4 (3 fraud); fraud overall: 5 of 20
+    pairs = [(True, True)] * 3 + [(True, False)] + [(False, True)] * 2 + [(False, False)] * 14
+    c = confusion(pairs)
+    assert (c.flagged, c.true_positives, c.total, c.total_fraud) == (4, 3, 20, 5)
+    assert c.precision == 0.75
+    assert c.recall == 0.6
+    assert c.base_rate == 0.25
+    assert c.lift == 3.0
+
+
+def test_confusion_with_nothing_flagged_is_zero_not_an_error():
+    c = confusion([(False, True), (False, False)])
+    assert c.precision == 0.0 and c.lift == 0.0

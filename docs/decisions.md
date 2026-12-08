@@ -69,6 +69,10 @@ group them by area, so they aren't always in numeric order.
 | 49 | Claude enrichment runs after scoring, in its own worker, from a queue in Postgres | Reliability |
 | 50 | Claude calls are bounded: 8s timeout, one retry, and a circuit breaker | Reliability |
 | 51 | An outage costs a row nothing; an unusable answer costs it one of 3 attempts | Reliability |
+| 52 | Evaluate on real labelled data through the real pipeline, in its own database and topic | Testing |
+| 53 | IEEE-CIS account = card1 + billing address + the day the card was first used | Testing |
+| 54 | Index transactions by (account_id, transaction_date), found by the real-data run | Risk |
+| 55 | Compare amounts to the average by multiplying, never by dividing by a rounded average | Risk |
 
 ---
 
@@ -1021,4 +1025,88 @@ queued.
 breaker in `/health` and logs rather than failing loudly at startup.
 
 **Revisit when:** there are real bad-answer rates to look at. Then decide whether 3 attempts is right.
+
+### 52. Evaluate on real labelled data through the real pipeline, in its own database and topic
+
+**Decision:** `python -m intelligence.eval.replay` measures the risk engine against the IEEE-CIS
+fraud labels by running the real system: it writes the transactions as the Go sync would, publishes
+one v2 event each to Kafka, and lets the real intelligence service (3 instances, one per partition)
+score them. Everything happens in a separate database (`ledgersignal_eval`, recreated each run; the
+tool refuses any name not ending in `_eval`) and a separate topic. The labels are never written to
+the database: the report reads them back from the zip. A plain-Python copy of the rules
+(`eval/reference_rules.py`) scores the same data in memory, and the report counts every transaction
+where the two disagree.
+
+**Why:**
+- A number from a side script only says the side script works. Going through Kafka, the consumer
+  and the SQL rules measures what the system actually does, and exercises it at 590k rows.
+- Keeping labels out of the database means nothing under test can see the answers.
+- Two independent implementations agreeing on every transaction is strong evidence both are right.
+  A shared bug would have to be written twice, two different ways.
+- The dev database and topic are never touched, so the demo data stays clean.
+
+**Trade-off:** a full run takes about 12 minutes instead of seconds. The reference rules import
+the engine's thresholds, so they check the logic, not the numbers themselves.
+
+**Revisit when:** the rules change: rerun and update the results file. Berka (no labels) comes
+next, to measure false alarms on ordinary accounts.
+
+### 53. IEEE-CIS account = card1 + billing address + the day the card was first used
+
+**Decision:** the dataset has no account ID, so the replay builds one from `card1`, `addr1` and the
+transaction day minus `D1` (days since the card's first transaction). Missing values become `na`
+instead of dropping the row.
+
+**Why:** every rule compares a transaction with the same account's history, so the account
+definition decides what the rules can see. Measured on all 590,540 rows with the same rules:
+
+| Account = | Accounts | Flagged | Precision | Recall |
+|---|---|---|---|---|
+| card1 | 13,553 | 60% | 3.9% (1.1x random) | 67% |
+| card1 + addr1 | 39,974 | 35% | 4.8% (1.4x) | 48% |
+| card1 + addr1 + card start day | 217,850 | 14% | 6.8% (1.9x) | 27% |
+
+`card1` alone puts up to 14,932 transactions in one "account", so velocity fires on most of them
+and the result is close to random. The third key is the closest to one customer, and Kaggle
+competitors found the same combination works as a customer ID.
+
+**Trade-off:** it's still an approximation, and it makes accounts short (median one transaction),
+so the amount rule often has no history. The report shows all three rows so the choice is visible.
+
+**Revisit when:** a dataset with real account IDs and labels is available.
+
+### 54. Index transactions by (account_id, transaction_date), found by the real-data run
+
+**Decision:** migration 000009 adds `idx_transactions_account_date`, built `CONCURRENTLY`. A small
+`go run ./cmd/migrate` command applies migrations without starting the service, for the evaluation
+database.
+
+**Why:** every rule filters by one account and a date, but the only index was on `item_id`. With a
+few hundred demo rows nobody could tell. On 590,540 rows each lookup was a full parallel scan: 58 ms
+to score one transaction, about 10 hours for the set. With the index: 1.0 ms (median of 500).
+`CONCURRENTLY` builds it without blocking writes, which is how you'd add it to a live table.
+
+**Trade-off:** slightly slower inserts and some disk. Not a concern at this size.
+
+**Revisit when:** the history queries change. A covering index (amount, category) could make them
+index-only, but 1 ms is already far below the per-message overhead.
+
+### 55. Compare amounts to the average by multiplying, never by dividing by a rounded average
+
+**Decision:** the large-amount rule checks `amount × count ≥ 3 × total` (and 5×) instead of
+`amount ÷ average ≥ 3`. The ratio is still worked out, but only for the reason text. The reference
+rules use exact fractions, a different route to the same exact answer.
+
+**Why:** the full IEEE-CIS replay's cross-check disagreed on 1 of 590,540 transactions. That
+account's earlier transactions totalled 34.00 over 6, an average of 5.666… Postgres rounds that to
+5.6666666666666667, so a 17.00 purchase, exactly 3x, came out as 2.99999999999999998x and wasn't
+flagged. The rule says "at least 3x", so the engine was wrong and the reference was right.
+Multiplying keeps everything in exact decimals, so a threshold means exactly what it says.
+
+**Trade-off:** none worth naming: the same query (sum and count instead of average) at the same
+speed. Re-scoring the dev data changed nothing; only an exact-boundary amount over a repeating
+average is affected.
+
+**Revisit when:** a rule needs a true division, for example a ratio between two averages. Then
+compare cross-multiplied there too.
 

@@ -93,17 +93,23 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # Rule 1: is this amount unusually large for THIS account specifically,
     # not against some global threshold? A $2,000 transaction is normal for
     # one account and wildly out of pattern for another.
-    avg_amount = (
-        session.query(func.avg(func.abs(Transaction.amount)))
+    #
+    # Compared as amount * count >= ratio * total, not amount / average:
+    # the average is usually a repeating decimal, and Postgres rounds it.
+    # An amount of exactly 3x (17.00 against 34.00 over 6 transactions)
+    # came out as 2.99999999999999998x and wasn't flagged. Multiplying
+    # keeps everything exact (decision 55).
+    total, count = (
+        session.query(func.sum(func.abs(Transaction.amount)), func.count(Transaction.id))
         .filter(*earlier)
-        .scalar()
+        .one()
     )
-    if avg_amount and avg_amount > 0:
-        ratio = amount / avg_amount
-        if ratio >= LARGE_AMOUNT_HIGH_RATIO:
+    if count and total and total > 0:
+        ratio = amount * count / total  # only for the reason text
+        if amount * count >= LARGE_AMOUNT_HIGH_RATIO * total:
             score += SCORE_LARGE_AMOUNT_HIGH
             reasons.append(f"Amount is {ratio:.1f}x this account's average transaction size")
-        elif ratio >= LARGE_AMOUNT_MEDIUM_RATIO:
+        elif amount * count >= LARGE_AMOUNT_MEDIUM_RATIO * total:
             score += SCORE_LARGE_AMOUNT_MEDIUM
             reasons.append(f"Amount is {ratio:.1f}x this account's average transaction size")
 
