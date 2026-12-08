@@ -7,6 +7,7 @@ package plaidclient
 import (
 	"context" // context.Context carries request-scoped data (like cancellation signals) through calls
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -183,26 +184,56 @@ func CreateCustomSandboxPublicToken(ctx context.Context, client *plaid.APIClient
 	return resp.GetPublicToken(), nil
 }
 
-// SyncTransactions pulls transaction data for a given access_token using Plaid's
-// /transactions/sync endpoint. Named return values again document the shape:
-// a list of new transactions, whether there's more data to page through, and an error.
-func SyncTransactions(ctx context.Context, client *plaid.APIClient, accessToken string) (added []plaid.Transaction, hasMore bool, err error) {
-	// Builds the sync request. We're not setting a cursor here, which tells Plaid
-	// "give me everything from the very beginning" rather than "just what changed since X."
+// SyncPage is one page of Plaid's /transactions/sync response: everything
+// that changed since the cursor we sent, plus the cursor to send next time.
+type SyncPage struct {
+	Added      []plaid.Transaction
+	Modified   []plaid.Transaction
+	Removed    []plaid.RemovedTransaction
+	NextCursor string
+	HasMore    bool
+}
+
+// ErrSyncMutation means the item's transactions changed while we were paging
+// through them. The caller must throw away the pages it has fetched and
+// restart from the cursor it started with, not from the latest page's cursor.
+var ErrSyncMutation = errors.New("transactions changed during pagination; restart from the original cursor")
+
+// syncPageSize is the largest page Plaid allows (the default is 100).
+// Bigger pages mean fewer round trips for an item with a long history.
+const syncPageSize = 500
+
+// SyncTransactionsPage fetches one page of changes after `cursor`. An empty
+// cursor means "never synced": Plaid starts from the beginning of the item's
+// history. Callers loop, passing NextCursor back in, until HasMore is false.
+func SyncTransactionsPage(ctx context.Context, client *plaid.APIClient, accessToken, cursor string) (SyncPage, error) {
 	request := plaid.NewTransactionsSyncRequest(accessToken)
+	if cursor != "" {
+		request.SetCursor(cursor)
+	}
+	request.SetCount(syncPageSize)
 
 	resp, _, err := client.PlaidApi.TransactionsSync(ctx).
 		TransactionsSyncRequest(*request).
 		Execute()
 	if err != nil {
-		// On error, return nil for the slice (an empty/absent list), false for hasMore,
-		// and the error itself.
-		return nil, false, err
+		// Turn this one Plaid error code into a sentinel error the caller can
+		// check with errors.Is, instead of making every caller parse Plaid's
+		// error JSON. Every other error is returned unchanged.
+		if plaidErr, convErr := plaid.ToPlaidError(err); convErr == nil &&
+			plaidErr.GetErrorCode() == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION" {
+			return SyncPage{}, ErrSyncMutation
+		}
+		return SyncPage{}, err
 	}
 
-	// resp.GetAdded() returns the slice of new transactions Plaid found.
-	// resp.GetHasMore() tells us whether there's a further page we haven't fetched yet.
-	return resp.GetAdded(), resp.GetHasMore(), nil
+	return SyncPage{
+		Added:      resp.GetAdded(),
+		Modified:   resp.GetModified(),
+		Removed:    resp.GetRemoved(),
+		NextCursor: resp.GetNextCursor(),
+		HasMore:    resp.GetHasMore(),
+	}, nil
 }
 
 // UpdateWebhook tells Plaid which URL to POST webhooks to for a given item —

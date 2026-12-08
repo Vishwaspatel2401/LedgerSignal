@@ -47,11 +47,14 @@ func (r *fakeRow) Scan(dest ...any) error {
 	if r.err != nil {
 		return r.err
 	}
-	ptr, ok := dest[0].(*[]byte)
-	if !ok {
+	switch ptr := dest[0].(type) {
+	case *[]byte:
+		*ptr = r.value
+	case *string:
+		*ptr = string(r.value)
+	default:
 		return errors.New("fakeRow.Scan: unsupported destination type")
 	}
-	*ptr = r.value
 	return nil
 }
 
@@ -234,5 +237,94 @@ func TestSaveTransaction_PropagatesExecError(t *testing.T) {
 
 	if err := SaveTransaction(context.Background(), db, "item-1", txn); err == nil {
 		t.Fatal("expected SaveTransaction to return the underlying Exec error, got nil")
+	}
+}
+
+func TestSaveTransaction_StoresPendingTransactionID(t *testing.T) {
+	db := &fakeDB{}
+	txn := *plaid.NewTransactionWithDefaults()
+	txn.SetTransactionId("txn-posted")
+	txn.SetDate("2026-08-12")
+	txn.SetPendingTransactionId("txn-pending")
+
+	if err := SaveTransaction(context.Background(), db, "item-1", txn); err != nil {
+		t.Fatalf("SaveTransaction returned an error: %v", err)
+	}
+	got, ok := db.execArgs[10].(*string)
+	if !ok || got == nil || *got != "txn-pending" {
+		t.Errorf("expected pending_transaction_id %q, got %v", "txn-pending", db.execArgs[10])
+	}
+}
+
+func TestSaveTransaction_NoPendingTransactionIDIsNull(t *testing.T) {
+	db := &fakeDB{}
+	txn := *plaid.NewTransactionWithDefaults()
+	txn.SetTransactionId("txn-1")
+	txn.SetDate("2026-08-12")
+
+	if err := SaveTransaction(context.Background(), db, "item-1", txn); err != nil {
+		t.Fatalf("SaveTransaction returned an error: %v", err)
+	}
+	// A nil *string is stored as NULL, not as an empty string.
+	if got, ok := db.execArgs[10].(*string); !ok || got != nil {
+		t.Errorf("expected a nil *string, got %#v", db.execArgs[10])
+	}
+}
+
+func TestGetSyncCursor_ReturnsStoredCursor(t *testing.T) {
+	db := &fakeDB{rowValue: []byte("cursor-abc")}
+
+	got, err := GetSyncCursor(context.Background(), db, "item-1")
+	if err != nil {
+		t.Fatalf("GetSyncCursor returned an error: %v", err)
+	}
+	if got != "cursor-abc" {
+		t.Errorf("expected cursor %q, got %q", "cursor-abc", got)
+	}
+}
+
+func TestSaveSyncCursor_PassesItemAndCursor(t *testing.T) {
+	db := &fakeDB{}
+
+	if err := SaveSyncCursor(context.Background(), db, "item-1", "cursor-xyz"); err != nil {
+		t.Fatalf("SaveSyncCursor returned an error: %v", err)
+	}
+	if db.execArgs[0] != "item-1" || db.execArgs[1] != "cursor-xyz" {
+		t.Errorf("unexpected args %v", db.execArgs)
+	}
+}
+
+func TestMarkTransactionRemoved_ReturnsStoredPayload(t *testing.T) {
+	db := &fakeDB{rowValue: []byte(`{"transaction_id":"txn-1"}`)}
+
+	raw, found, err := MarkTransactionRemoved(context.Background(), db, "txn-1")
+	if err != nil {
+		t.Fatalf("MarkTransactionRemoved returned an error: %v", err)
+	}
+	if !found {
+		t.Fatal("expected found to be true")
+	}
+	if string(raw) != `{"transaction_id":"txn-1"}` {
+		t.Errorf("unexpected raw payload %s", raw)
+	}
+}
+
+func TestMarkTransactionRemoved_UnknownTransactionIsNotAnError(t *testing.T) {
+	db := &fakeDB{rowErr: pgx.ErrNoRows}
+
+	_, found, err := MarkTransactionRemoved(context.Background(), db, "never-stored")
+	if err != nil {
+		t.Fatalf("expected no error for a transaction we never stored, got %v", err)
+	}
+	if found {
+		t.Error("expected found to be false")
+	}
+}
+
+func TestMarkTransactionRemoved_PropagatesRealErrors(t *testing.T) {
+	db := &fakeDB{rowErr: errors.New("connection reset")}
+
+	if _, _, err := MarkTransactionRemoved(context.Background(), db, "txn-1"); err == nil {
+		t.Fatal("expected the database error to be returned")
 	}
 }

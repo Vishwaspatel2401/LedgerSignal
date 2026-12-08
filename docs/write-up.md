@@ -54,7 +54,7 @@ In the spirit of the same honesty above:
 - **No frontend exists.** The planned React dashboard (chat-style query UI, transaction/risk views) hasn't been started.
 - **Still running entirely on local Docker.** The Oracle Cloud deployment described in this project's own resume framing hasn't happened yet — worth being direct about that distinction between the plan and the current state.
 - **The event schema is mirrored by hand** across `internal/events/events.go` (Go) and `intelligence/schemas.py` (Python) — no schema registry, no codegen. A field change in one language won't warn you the other is now out of sync.
-- **`requirements.txt` is deliberately unpinned**, a direct consequence of the `pydantic-core` build failure above — fine on one dev machine, not reproducible across environments until it's re-pinned inside a fixed container image.
+- **Python dependencies are pinned to direct versions only.** Transitive dependencies still float, so two installs can differ slightly. A full lock file (pip-tools or uv) would close that gap.
 - **The async Kafka consumer's synchronous DB work** runs via `asyncio.to_thread` with no pool sizing — correct at today's message volume, a real bottleneck the moment that volume grows.
 
 ## What I'd do differently

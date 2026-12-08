@@ -17,7 +17,7 @@ from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .models import Transaction
+from .models import Transaction, is_live
 from .schemas import NormalizedTransactionEvent
 
 # Thresholds — deliberately simple, named constants rather than magic numbers
@@ -70,6 +70,7 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
         .filter(
             Transaction.account_id == txn.account_id,
             Transaction.plaid_transaction_id != event.plaid_transaction_id,
+            is_live(),
         )
         .scalar()
     )
@@ -89,6 +90,7 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
         .filter(
             Transaction.account_id == txn.account_id,
             Transaction.transaction_date == txn.transaction_date,
+            is_live(),
         )
         .scalar()
         or 0
@@ -107,6 +109,7 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
                 Transaction.account_id == txn.account_id,
                 Transaction.category == txn.category,
                 Transaction.plaid_transaction_id != event.plaid_transaction_id,
+                is_live(),
             )
             .scalar()
             or 0

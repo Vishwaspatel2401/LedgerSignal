@@ -43,8 +43,22 @@ class Transaction(Base):
     category = Column(String)
     transaction_date = Column(Date, nullable=False)
     pending = Column(Boolean, nullable=False, default=False)
+    # Migration 000006. Set by Go's sync when Plaid lists the transaction in
+    # `removed`; NULL means it still exists at the bank.
+    pending_transaction_id = Column(String)
+    removed_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+def is_live():
+    """SQL condition for transactions that still exist at the bank.
+
+    Removed transactions are soft-deleted (decision 25 in docs/decisions.md),
+    so every query that counts, sums or averages transactions must use this.
+    Forgetting it double-counts a pending transaction and its posted version.
+    """
+    return Transaction.removed_at.is_(None)
 
 
 class RiskSignal(Base):
