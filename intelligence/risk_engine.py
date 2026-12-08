@@ -10,6 +10,16 @@ plaid_transaction_id, which is guaranteed to already exist there — Go's
 SaveTransaction runs and commits before the event is ever published (see
 SyncItemTransactions in internal/api/handlers.go). Postgres, not the event, is
 the source of truth for normalized fields; the event is just the trigger.
+
+Point-in-time rule: a transaction is only compared with history from
+*before* its own date. Without this, a transaction's score changed as later
+transactions arrived (a "first ever" category stopped being first once a
+second one showed up), so the same transaction scored differently on day 1
+and day 30, and replaying an old event gave a different answer. With it, a
+score depends only on what was known on that date, so re-scoring, re-seeding
+and replaying all give the same result. The amount is also read from the
+stored row, not the event, for the same reason: an old event replayed after
+a newer change still scores the current data.
 """
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -43,13 +53,20 @@ class RiskAssessment:
 
 
 def score_transaction(session: Session, event: NormalizedTransactionEvent) -> RiskAssessment:
-    """Runs every rule against one transaction and returns the combined result."""
+    """Score the transaction an event points at. Only the event's ID is used:
+    everything else comes from the stored row (see the module docstring)."""
+    return score_transaction_id(session, event.plaid_transaction_id)
+
+
+def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAssessment:
+    """Runs every rule against one stored transaction and returns the combined
+    result. Also used by rescore.py to backfill scores after a rule change."""
     score = 0.0
     reasons: list[str] = []
 
     txn = (
         session.query(Transaction)
-        .filter(Transaction.plaid_transaction_id == event.plaid_transaction_id)
+        .filter(Transaction.plaid_transaction_id == plaid_transaction_id)
         .one_or_none()
     )
     if txn is None:
@@ -57,21 +74,28 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
         # publishing), but fail loudly rather than scoring against nothing —
         # a silent zero-score here would be worse than an obvious error.
         raise LookupError(
-            f"no transactions row found for plaid_transaction_id={event.plaid_transaction_id}"
+            f"no transactions row found for plaid_transaction_id={plaid_transaction_id}"
         )
 
-    amount = abs(event.amount)
+    # From the stored row, not the event: a stale event (e.g. replayed from
+    # the DLQ after a newer "modified") must not score an outdated amount.
+    amount = abs(txn.amount)
+
+    # Every history query below only looks at live transactions dated before
+    # this one (see the module docstring). That also excludes the
+    # transaction itself.
+    earlier = (
+        Transaction.account_id == txn.account_id,
+        Transaction.transaction_date < txn.transaction_date,
+        is_live(),
+    )
 
     # Rule 1: is this amount unusually large for THIS account specifically,
     # not against some global threshold? A $2,000 transaction is normal for
     # one account and wildly out of pattern for another.
     avg_amount = (
         session.query(func.avg(func.abs(Transaction.amount)))
-        .filter(
-            Transaction.account_id == txn.account_id,
-            Transaction.plaid_transaction_id != event.plaid_transaction_id,
-            is_live(),
-        )
+        .filter(*earlier)
         .scalar()
     )
     if avg_amount and avg_amount > 0:
@@ -84,7 +108,9 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
             reasons.append(f"Amount is {ratio:.1f}x this account's average transaction size")
 
     # Rule 2: transaction velocity — a burst of activity on the same day is a
-    # common early signal for both fraud and account takeover.
+    # common early signal for both fraud and account takeover. This one counts
+    # the whole day, including this transaction: Plaid only gives a date, not
+    # a time, so the day is the smallest unit we can order by.
     same_day_count = (
         session.query(func.count(Transaction.id))
         .filter(
@@ -99,18 +125,13 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
         score += SCORE_VELOCITY
         reasons.append(f"{same_day_count} transactions for this account on {txn.transaction_date}")
 
-    # Rule 3: a category this account has genuinely never used before is
+    # Rule 3: a category this account has never used *before this date* is
     # worth a small flag — not damning on its own, but meaningful combined
     # with the other two.
     if txn.category:
         prior_category_count = (
             session.query(func.count(Transaction.id))
-            .filter(
-                Transaction.account_id == txn.account_id,
-                Transaction.category == txn.category,
-                Transaction.plaid_transaction_id != event.plaid_transaction_id,
-                is_live(),
-            )
+            .filter(*earlier, Transaction.category == txn.category)
             .scalar()
             or 0
         )

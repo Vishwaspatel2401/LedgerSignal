@@ -56,6 +56,8 @@ group them by area, so they aren't always in numeric order.
 | 36 | If the dead-letter topic can't be written, stop without committing | Reliability |
 | 37 | Each service creates the topic it owns on startup | Kafka |
 | 38 | Replay is a manual command with its own consumer group, bounded at start | Reliability |
+| 39 | Risk rules only see history from before the transaction; the amount comes from the stored row | Risk |
+| 40 | Backfill scores with a re-score command that clears stale Claude summaries | Risk |
 
 ---
 
@@ -603,7 +605,7 @@ original key and value bytes, plus headers: `dlq.reason` (`invalid_message` or
 
 **Trade-off:**
 - Ordering for that account is broken. Later events for the same account are processed before the dead-lettered one.
-- A replayed event can be older than what's already been scored. Scoring uses the event's `amount`, so replaying a stale `added` after a newer `modified` would score the old amount.
+- A replayed event can be older than what's already been scored. Scoring uses the event's `amount`, so replaying a stale `added` after a newer `modified` would score the old amount. *(Fixed by decision 39: scoring now reads the stored row.)*
 
 **Revisit when:** ordering per account matters for correctness. Options: score from the current
 database row instead of the event (then any replay is harmless), or park every later event for
@@ -698,4 +700,50 @@ the broker to confirm, then commits.
 
 **Revisit when:** the DLQ holds a mix of causes and only some are fixed. Then add a filter by
 reason, or by original offset.
+
+## Risk scoring (Phase 1, follow-up)
+
+### 39. Risk rules only see history from before the transaction; the amount comes from the stored row
+
+**Decision:**
+- The average-amount and new-category rules count only the account's live transactions dated strictly before the one being scored.
+- The velocity rule still counts the whole day.
+- The amount comes from the `transactions` row, not the Kafka event.
+
+**Why:**
+- A failure drill showed scores drifting. Two transactions scored HIGH in the morning came back MEDIUM and LOW that afternoon, because later syncs had added transactions dated after them. The rules were looking at the future.
+- Measured on the dev data, 360 of 2,638 stored scores (13.6%) differed from a point-in-time score, and 90 had the wrong level, in both directions.
+- A score should be a function of what was known on the transaction's date. Then re-scoring, re-seeding and replaying from the DLQ all give the same answer, and a future backtest can be trusted.
+- Reading the amount from the row follows decision 6 (Postgres is the source of truth, the event is a trigger). It means a stale event replayed after a newer change can't score an old amount.
+
+**Trade-off:**
+- Plaid gives a date, not a time, so two transactions on the same day can't see each other. A huge purchase doesn't raise the average for a same-day one, and two same-day purchases in a new category are both "first".
+- Velocity counts the whole day, so it can still change if a late-arriving transaction is dated the same day. That's information from the same day, not the future.
+- Scores already stored were computed the old way, so they had to be backfilled (decision 40).
+
+**Revisit when:** transactions carry a reliable time (Plaid's `datetime` is often null in
+Sandbox). Then order by time instead of date.
+
+### 40. Backfill scores with a re-score command that clears stale Claude summaries
+
+**Decision:** `python -m intelligence.rescore [--dry-run]` re-scores every live transaction with
+the current rules. A row whose score, level and reasons already match is left alone, including
+its `updated_at`. A row that differs gets the new score, level and reasons, and its
+`risk_summary` is cleared. `income_classification` is kept. Removed transactions are skipped.
+Everything happens in one database transaction.
+
+**Why:**
+- Decision 39 changed 551 stored rows (90 levels). Leaving them meant the dashboard showed scores the rules no longer produce.
+- A command rather than a one-off SQL update, because rules will change again. A rule change and the backfill of the data it produced should ship together, with a dry run and tests.
+- The summary is Claude's explanation of the old reasons, so after a change it can contradict the reasons shown next to it. No summary is better than a wrong one.
+- Re-scoring through the consumer instead would have regenerated summaries, but enrichment is off locally, so it would have cleared all 964 summaries, not just the 201 stale ones.
+- Income classification describes the transaction, not its risk, so it stays valid.
+- One transaction: a crash leaves nothing half-applied. Skipping unchanged rows makes it idempotent and keeps `updated_at` meaningful.
+
+**Trade-off:**
+- 201 flagged transactions have no summary until enrichment runs again, which costs one Claude call each.
+- It loads every signal in one pass and one transaction. Fine for thousands of rows, but not for millions.
+
+**Revisit when:** the table is large (then batch by account and commit per batch), or summaries
+matter for a demo (then add an option to re-enrich only the cleared rows).
 
