@@ -84,6 +84,12 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # Every history query below only looks at live transactions dated before
     # this one (see the module docstring). That also excludes the
     # transaction itself.
+    #
+    # They only touch account_id, transaction_date, amount, category and
+    # removed_at, which are all in the covering index (migration 000010), so
+    # Postgres answers them from the index without reading the table. Keep it
+    # that way: count rows with func.count(), not count(Transaction.id), and
+    # add any new column a rule needs to the index (decision 57).
     earlier = (
         Transaction.account_id == txn.account_id,
         Transaction.transaction_date < txn.transaction_date,
@@ -100,7 +106,7 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # came out as 2.99999999999999998x and wasn't flagged. Multiplying
     # keeps everything exact (decision 55).
     total, count = (
-        session.query(func.sum(func.abs(Transaction.amount)), func.count(Transaction.id))
+        session.query(func.sum(func.abs(Transaction.amount)), func.count())
         .filter(*earlier)
         .one()
     )
@@ -118,7 +124,7 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # the whole day, including this transaction: Plaid only gives a date, not
     # a time, so the day is the smallest unit we can order by.
     same_day_count = (
-        session.query(func.count(Transaction.id))
+        session.query(func.count())
         .filter(
             Transaction.account_id == txn.account_id,
             Transaction.transaction_date == txn.transaction_date,
@@ -136,7 +142,7 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # with the other two.
     if txn.category:
         prior_category_count = (
-            session.query(func.count(Transaction.id))
+            session.query(func.count())
             .filter(*earlier, Transaction.category == txn.category)
             .scalar()
             or 0

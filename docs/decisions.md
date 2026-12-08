@@ -74,6 +74,8 @@ group them by area, so they aren't always in numeric order.
 | 54 | Index transactions by (account_id, transaction_date), found by the real-data run | Risk |
 | 55 | Compare amounts to the average by multiplying, never by dividing by a rounded average | Risk |
 | 56 | Berka measures false alarms: Plaid sign convention, purpose-first categories | Testing |
+| 57 | The history index covers every column the rules read, so they never touch the table | Risk |
+| 58 | A commit refused by a rebalance is skipped, not fatal | Reliability |
 
 ---
 
@@ -1092,6 +1094,8 @@ to score one transaction, about 10 hours for the set. With the index: 1.0 ms (me
 **Revisit when:** the history queries change. A covering index (amount, category) could make them
 index-only, but 1 ms is already far below the per-message overhead.
 
+**Revisited:** Berka's long histories made it 4 ms; replaced by a covering index in decision 57.
+
 ### 55. Compare amounts to the average by multiplying, never by dividing by a rounded average
 
 **Decision:** the large-amount rule checks `amount × count ≥ 3 × total` (and 5×) instead of
@@ -1140,3 +1144,56 @@ length also made scoring 4x slower than on IEEE-CIS (see decision 54's "revisit 
 
 **Revisit when:** the amount rule is changed to keep separate baselines for money in and money
 out. Re-run both datasets then: Berka should drop sharply, IEEE-CIS (all purchases) shouldn't move.
+
+### 57. The history index covers every column the rules read, so they never touch the table
+
+**Decision:** migration 000010 replaces 000009's index with
+`(account_id, transaction_date) INCLUDE (amount, category, removed_at)`, and 000011 drops the old
+one. The rules count rows with `count(*)` instead of `count(id)`, because `id` isn't in the index.
+A test applies the real migration, records the SQL the engine runs, and fails if any history query
+is not an Index Only Scan on that index.
+
+**Why:** the Berka replay scored at 4 ms against 1 ms on IEEE-CIS. The index found an account's rows,
+but Postgres still fetched each one from the table to read its amount and category. Rows are written
+in date order for all accounts at once, so one account's history sits on as many pages as it has
+rows: 626 page reads for the busiest account's 673 earlier transactions. With every column in the
+index, the same query read 11 pages. On 2,000 Berka transactions the engine's median went from
+3.7 ms to 0.95 ms and its p95 from 7.6 ms to 1.1 ms.
+The full replay through Kafka went from 285 to 741 transactions a second (61.7 to 23.8 min), with
+every score identical and 0 cross-check disagreements.
+
+**Trade-off:** a bigger index (it now carries amount, category and removed_at), so slightly slower
+inserts and more disk. An index-only scan also only skips the table for pages vacuum has marked all
+visible: the newest rows still cost a table read until autovacuum gets to them. And the index has to
+grow with the rules: a rule that reads a new column quietly brings the table reads back, which is
+what the test is for.
+
+**Revisit when:** a rule needs a column that isn't in the index (add it to INCLUDE, or accept the cost
+knowingly), or when the account average is kept as a running total per account instead of
+recomputed on every score. That makes each score constant-time, but every insert, removal and
+pending→posted change must then update it correctly.
+
+### 58. A commit refused by a rebalance is skipped, not fatal
+
+**Decision:** if committing a message's offset fails with `CommitFailedError` (the group is
+rebalancing) or `IllegalStateError` (the partition now belongs to another instance), the consumer
+logs a warning and carries on. Any other commit error still stops the loop, as before. The
+evaluation replay now also watches each instance's `/health` and refuses to write a report when any
+transaction is unscored.
+
+**Why:** a rebalance happens every time an instance joins or leaves: scaling up, a rolling deploy,
+one restart. Treating its refused commit as fatal made it a cascade. The second full Berka replay
+lost all three instances 6 seconds in: the third instance joined a little late, the rebalance
+refused the first instance's commit, that instance's consumer stopped and left the group, which
+caused the next rebalance, which stopped the other two. Skipping the commit is safe because of
+decision 34: the message stays uncommitted, so whichever instance owns the partition now reads it
+again, and scoring is an upsert.
+
+**Trade-off:** a few messages around each rebalance are scored twice. A commit error that isn't a
+rebalance (broker unreachable) still stops the consumer and leaves the restart to the orchestrator,
+through `/health`. Whether a commit lands inside a rebalance depends on heartbeat timing, so the
+real-broker test only reaches the refused commit in most runs; fake-consumer tests cover both errors
+every time.
+
+**Revisit when:** commits are batched (decision 34's "revisit when"). Then commit what's been handled
+in a rebalance listener's `on_partitions_revoked`, so fewer messages are scored twice.

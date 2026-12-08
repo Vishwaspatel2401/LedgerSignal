@@ -15,6 +15,11 @@ crash halfway through means the message is read again on restart
 (at-least-once delivery), and no message is ever silently dropped: it is
 either processed, skipped on purpose, or parked in the DLQ where
 `python -m intelligence.replay_dlq` can send it back.
+
+A commit can also be refused because the consumer group rebalanced while
+the message was being handled (an instance joined or left). That isn't an
+error: the message is read again by whichever instance owns its partition
+now, and scoring it twice is harmless (save_assessment is an upsert).
 """
 import asyncio
 import logging
@@ -23,6 +28,7 @@ from typing import Awaitable, Callable
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
+from aiokafka.errors import CommitFailedError, IllegalStateError
 from sqlalchemy import and_, case, func
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
@@ -112,13 +118,34 @@ async def consume_forever(
             await handle_message(
                 record, process=process, dead_letter=dead_letter.send, sleep=sleep
             )
-            await consumer.commit(
-                {TopicPartition(record.topic, record.partition): record.offset + 1}
-            )
+            await commit(consumer, record)
     finally:
         await consumer.stop()
         await producer.stop()
 
+
+async def commit(consumer, record) -> bool:
+    """Commit past `record`. Returns False if a rebalance got in the way.
+
+    While the group rebalances, Kafka refuses commits (CommitFailedError),
+    and once it's done the partition may belong to another instance
+    (IllegalStateError: not assigned). Both used to stop the loop, so one
+    instance joining took down every other one, and their leaving caused
+    the next rebalance: the full Berka replay lost all three instances that
+    way (docs/bugs.md). Now the loop carries on. The message stays
+    uncommitted, so the partition's owner reads it again from the last
+    committed offset: at-least-once, and re-scoring is an upsert.
+    """
+    try:
+        await consumer.commit({TopicPartition(record.topic, record.partition): record.offset + 1})
+        return True
+    except (CommitFailedError, IllegalStateError) as exc:
+        logger.warning(
+            "commit for %s[%d]@%d refused during a rebalance (%s); "
+            "it will be read again by the partition's owner",
+            record.topic, record.partition, record.offset, type(exc).__name__,
+        )
+        return False
 
 async def handle_message(
     record,

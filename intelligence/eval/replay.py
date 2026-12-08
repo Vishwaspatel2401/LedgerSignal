@@ -39,6 +39,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import Callable
 from pathlib import Path
@@ -125,6 +127,12 @@ def main() -> None:
         run = report.collect(engine, txns, scoring, args.limit, TOPIC_PARTITIONS)
     finally:
         engine.dispose()
+    missing = len(run.txns) - len(run.scored)
+    if missing:
+        # A report on part of the data reads like a result and isn't one: it
+        # would have replaced the real one with numbers from the first 0.4%.
+        sys.exit(f"{missing:,} of {len(run.txns):,} transactions were never scored; "
+                 f"no report written (logs: {scoring['logs'] if scoring else 'n/a'})")
     if args.dataset == "ieee-cis":
         text_out = report.ieee_cis(run, {t.plaid_transaction_id: fraud for t, fraud in rows})
     else:
@@ -286,9 +294,14 @@ def score_with_service(url, topic: str, expected: int, instances: int) -> dict:
     try:
         while True:
             time.sleep(5)
-            for service in services:
+            for i, service in enumerate(services):
                 if service.poll() is not None:
                     raise SystemExit(f"a service instance exited early (code {service.returncode}); see {log_dir}")
+                # A consumer that stops leaves its process running and says so
+                # on /health (503), so an orchestrator can restart it. Waiting
+                # for the process to exit would wait forever.
+                if consumer_stopped(SERVICE_PORT + i):
+                    raise SystemExit(f"service instance {i}'s Kafka consumer stopped; see {log_dir}/service-{i}.log")
             with engine.connect() as conn:
                 count = conn.execute(text("SELECT count(*) FROM risk_signals")).scalar()
             elapsed = time.monotonic() - started
@@ -310,6 +323,19 @@ def score_with_service(url, topic: str, expected: int, instances: int) -> dict:
         engine.dispose()
     return {"seconds": time.monotonic() - started, "instances": instances, "logs": str(log_dir)}
 
+
+
+def consumer_stopped(port: int) -> bool:
+    """True if the instance on this port reports its consumer has stopped.
+    An instance that isn't answering yet (still starting) counts as fine:
+    the process-exit check above catches one that never starts."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2):
+            return False
+    except urllib.error.HTTPError as exc:
+        return exc.code == 503
+    except OSError:
+        return False
 
 if __name__ == "__main__":
     main()

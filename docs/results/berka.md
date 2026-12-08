@@ -52,9 +52,9 @@ The same rules re-implemented in plain Python over the whole dataset in memory d
 
 ## Speed
 
-- Whole run through Kafka: 1,056,320 scored in 61.7 min (285 per second, 3 service instance(s), 3 partitions)
-- First to last stored score: 61.6 min
-- Risk engine alone, 500 random transactions: median 4.0 ms, p95 8.3 ms
+- Whole run through Kafka: 1,056,320 scored in 23.8 min (741 per second, 3 service instance(s), 3 partitions)
+- First to last stored score: 23.7 min
+- Risk engine alone, 500 random transactions: median 1.4 ms, p95 2.4 ms
 
 ## What this does and doesn't show
 
