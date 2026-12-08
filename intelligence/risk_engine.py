@@ -100,24 +100,37 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # not against some global threshold? A $2,000 transaction is normal for
     # one account and wildly out of pattern for another.
     #
+    # Money in and money out have separate baselines: a deposit is compared
+    # with the account's earlier deposits, a payment with its earlier
+    # payments (Plaid: positive is money out). One average over both let
+    # small monthly interest credits and fees drag the baseline down, so on
+    # real bank data every salary-sized deposit looked large: money in was
+    # flagged at 13.4%, money out at 2.3% (decision 59). A zero amount has
+    # no direction and can't be large, so the rule skips it.
+    #
     # Compared as amount * count >= ratio * total, not amount / average:
     # the average is usually a repeating decimal, and Postgres rounds it.
     # An amount of exactly 3x (17.00 against 34.00 over 6 transactions)
     # came out as 2.99999999999999998x and wasn't flagged. Multiplying
     # keeps everything exact (decision 55).
-    total, count = (
-        session.query(func.sum(func.abs(Transaction.amount)), func.count())
-        .filter(*earlier)
-        .one()
-    )
-    if count and total and total > 0:
-        ratio = amount * count / total  # only for the reason text
-        if amount * count >= LARGE_AMOUNT_HIGH_RATIO * total:
-            score += SCORE_LARGE_AMOUNT_HIGH
-            reasons.append(f"Amount is {ratio:.1f}x this account's average transaction size")
-        elif amount * count >= LARGE_AMOUNT_MEDIUM_RATIO * total:
-            score += SCORE_LARGE_AMOUNT_MEDIUM
-            reasons.append(f"Amount is {ratio:.1f}x this account's average transaction size")
+    if txn.amount != 0:
+        money_out = txn.amount > 0
+        same_direction = Transaction.amount > 0 if money_out else Transaction.amount < 0
+        total, count = (
+            session.query(func.sum(func.abs(Transaction.amount)), func.count())
+            .filter(*earlier, same_direction)
+            .one()
+        )
+        if count and total and total > 0:
+            ratio = amount * count / total  # only for the reason text
+            baseline = "outgoing" if money_out else "incoming"
+            reason = f"Amount is {ratio:.1f}x this account's average {baseline} transaction"
+            if amount * count >= LARGE_AMOUNT_HIGH_RATIO * total:
+                score += SCORE_LARGE_AMOUNT_HIGH
+                reasons.append(reason)
+            elif amount * count >= LARGE_AMOUNT_MEDIUM_RATIO * total:
+                score += SCORE_LARGE_AMOUNT_MEDIUM
+                reasons.append(reason)
 
     # Rule 2: transaction velocity — a burst of activity on the same day is a
     # common early signal for both fraud and account takeover. This one counts

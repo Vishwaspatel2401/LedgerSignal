@@ -19,7 +19,7 @@ from intelligence.models import RiskSignal
 from intelligence.risk_engine import RiskAssessment
 from intelligence.tests.test_removed_transactions import TODAY, add_txn
 
-BIG = RiskAssessment(score=40.0, level="MEDIUM", reasons=["Amount is 6.0x this account's average transaction size"])
+BIG = RiskAssessment(score=40.0, level="MEDIUM", reasons=["Amount is 6.0x this account's average outgoing transaction"])
 SMALL = RiskAssessment(score=0.0, level="LOW", reasons=[])
 
 

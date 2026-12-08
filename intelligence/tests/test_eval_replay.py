@@ -117,6 +117,21 @@ SCENARIO = [
     *[eval_txn(f"d-{i}", amt, D - timedelta(days=1), account="acct-d")
       for i, amt in enumerate(["4.00", "5.00", "5.00", "6.00", "6.00", "8.00"])],
     eval_txn("d-exactly-3x-repeating", "17.00", D, account="acct-d"),
+    # acct-e: Berka in miniature (decision 59). Six 1.00 interest credits
+    # (money in is negative, as in Plaid) and two 100.00 payments. One
+    # average over both is 25.75, so an ordinary 150.00 payment looked 5.8x
+    # and a 6.00 deposit, 6x the usual deposit, looked small.
+    *[eval_txn(f"e-interest-{i}", "-1.00", D - timedelta(days=10 - i), account="acct-e")
+      for i in range(6)],
+    eval_txn("e-pay-1", "100.00", D - timedelta(days=4), account="acct-e"),
+    eval_txn("e-pay-2", "100.00", D - timedelta(days=3), account="acct-e"),
+    eval_txn("e-pay-normal", "150.00", D, account="acct-e"),   # 1.5x payments
+    eval_txn("e-deposit-6x", "-6.00", D, account="acct-e"),    # 6x deposits
+    eval_txn("e-zero", "0.00", D, account="acct-e"),           # no direction
+    # acct-f: the first deposit has no earlier deposits to compare with.
+    *[eval_txn(f"f-pay-{i}", "10.00", D - timedelta(days=i + 1), account="acct-f")
+      for i in range(3)],
+    eval_txn("f-first-deposit", "-100.00", D, account="acct-f"),
 ]
 
 
@@ -151,6 +166,11 @@ def test_reference_rules_scenario_results():
     assert r["c-huge"].rules == {R.AMOUNT_HIGH}
     assert r["c-target"].rules == set()  # 59.99 / 20.00 < 3; the same-day 9000 isn't history
     assert r["d-exactly-3x-repeating"].rules == {R.AMOUNT_MEDIUM}
+    # Money in and money out each against their own history (decision 59).
+    assert r["e-pay-normal"].rules == set()            # was HIGH: 150 / 25.75 = 5.8x
+    assert r["e-deposit-6x"].rules == {R.AMOUNT_HIGH}  # was nothing: 6 / 25.75
+    assert r["e-zero"].rules == set()
+    assert r["f-first-deposit"].rules == set()         # was HIGH: 10x the payments
 
 
 def test_account_definition_changes_the_answer():
