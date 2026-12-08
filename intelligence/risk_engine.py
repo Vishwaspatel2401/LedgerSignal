@@ -53,13 +53,20 @@ class RiskAssessment:
 
 
 def score_transaction(session: Session, event: NormalizedTransactionEvent) -> RiskAssessment:
-    """Runs every rule against one transaction and returns the combined result."""
+    """Score the transaction an event points at. Only the event's ID is used:
+    everything else comes from the stored row (see the module docstring)."""
+    return score_transaction_id(session, event.plaid_transaction_id)
+
+
+def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAssessment:
+    """Runs every rule against one stored transaction and returns the combined
+    result. Also used by rescore.py to backfill scores after a rule change."""
     score = 0.0
     reasons: list[str] = []
 
     txn = (
         session.query(Transaction)
-        .filter(Transaction.plaid_transaction_id == event.plaid_transaction_id)
+        .filter(Transaction.plaid_transaction_id == plaid_transaction_id)
         .one_or_none()
     )
     if txn is None:
@@ -67,7 +74,7 @@ def score_transaction(session: Session, event: NormalizedTransactionEvent) -> Ri
         # publishing), but fail loudly rather than scoring against nothing —
         # a silent zero-score here would be worse than an obvious error.
         raise LookupError(
-            f"no transactions row found for plaid_transaction_id={event.plaid_transaction_id}"
+            f"no transactions row found for plaid_transaction_id={plaid_transaction_id}"
         )
 
     # From the stored row, not the event: a stale event (e.g. replayed from

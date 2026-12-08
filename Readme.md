@@ -258,6 +258,17 @@ same answer. The amount is read from the stored row, not the event.
 Total score maps to `HIGH` at 50 and above, `MEDIUM` at 20 and above, otherwise `LOW`. Each
 firing rule appends a human-readable reason to `reasons`.
 
+After a rule change, re-score what's already stored:
+
+```bash
+intelligence/venv/bin/python -m intelligence.rescore --dry-run
+intelligence/venv/bin/python -m intelligence.rescore
+```
+
+It only rewrites rows whose score, level or reasons changed, all in one database transaction.
+It clears their Claude `risk_summary`, because that summary explained the old reasons, and it
+keeps `income_classification`. Running it twice changes nothing the second time.
+
 Claude then adds a plain-English `risk_summary` for flagged transactions, and classifies
 credits as salary, gig income, transfer, refund, or other.
 

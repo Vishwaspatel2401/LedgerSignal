@@ -57,6 +57,7 @@ group them by area, so they aren't always in numeric order.
 | 37 | Each service creates the topic it owns on startup | Kafka |
 | 38 | Replay is a manual command with its own consumer group, bounded at start | Reliability |
 | 39 | Risk rules only see history from before the transaction; the amount comes from the stored row | Risk |
+| 40 | Backfill scores with a re-score command that clears stale Claude summaries | Risk |
 
 ---
 
@@ -718,8 +719,31 @@ reason, or by original offset.
 **Trade-off:**
 - Plaid gives a date, not a time, so two transactions on the same day can't see each other. A huge purchase doesn't raise the average for a same-day one, and two same-day purchases in a new category are both "first".
 - Velocity counts the whole day, so it can still change if a late-arriving transaction is dated the same day. That's information from the same day, not the future.
-- Scores already stored were computed the old way and stay as they are until re-scored.
+- Scores already stored were computed the old way, so they had to be backfilled (decision 40).
 
 **Revisit when:** transactions carry a reliable time (Plaid's `datetime` is often null in
 Sandbox). Then order by time instead of date.
+
+### 40. Backfill scores with a re-score command that clears stale Claude summaries
+
+**Decision:** `python -m intelligence.rescore [--dry-run]` re-scores every live transaction with
+the current rules. A row whose score, level and reasons already match is left alone, including
+its `updated_at`. A row that differs gets the new score, level and reasons, and its
+`risk_summary` is cleared. `income_classification` is kept. Removed transactions are skipped.
+Everything happens in one database transaction.
+
+**Why:**
+- Decision 39 changed 551 stored rows (90 levels). Leaving them meant the dashboard showed scores the rules no longer produce.
+- A command rather than a one-off SQL update, because rules will change again. A rule change and the backfill of the data it produced should ship together, with a dry run and tests.
+- The summary is Claude's explanation of the old reasons, so after a change it can contradict the reasons shown next to it. No summary is better than a wrong one.
+- Re-scoring through the consumer instead would have regenerated summaries, but enrichment is off locally, so it would have cleared all 964 summaries, not just the 201 stale ones.
+- Income classification describes the transaction, not its risk, so it stays valid.
+- One transaction: a crash leaves nothing half-applied. Skipping unchanged rows makes it idempotent and keeps `updated_at` meaningful.
+
+**Trade-off:**
+- 201 flagged transactions have no summary until enrichment runs again, which costs one Claude call each.
+- It loads every signal in one pass and one transaction. Fine for thousands of rows, but not for millions.
+
+**Revisit when:** the table is large (then batch by account and commit per batch), or summaries
+matter for a demo (then add an option to re-enrich only the cleared rows).
 
