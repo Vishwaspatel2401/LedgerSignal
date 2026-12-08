@@ -9,13 +9,13 @@ import random
 import statistics
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from intelligence.risk_engine import score_transaction_id
+from intelligence.risk_engine import MIN_AMOUNT_HISTORY, score_transaction_id
 
 from . import reference_rules as R
 from .dataset import EvalTransaction
@@ -37,9 +37,17 @@ class Run:
     first_last: tuple
     limit: int | None
     partitions: int
+    _reference: dict | None = field(default=None, repr=False)
 
     def flagged(self, t: EvalTransaction) -> bool:
         return self.stored[t.plaid_transaction_id].risk_level in FLAGGED
+
+    @property
+    def reference(self) -> dict:
+        """reference_rules' scores for every transaction, worked out once."""
+        if self._reference is None:
+            self._reference = R.score_all(self.txns)
+        return self._reference
 
 
 def collect(engine, txns, scoring, limit, partitions) -> Run:
@@ -97,16 +105,15 @@ def header(run: Run, title: str, facts: list[str]) -> list[str]:
 
 
 def no_history_note(run: Run) -> str:
-    first_day: dict = {}
-    for t in run.txns:
-        first_day[t.account_id] = min(t.day, first_day.get(t.account_id, t.day))
-    n = sum(1 for t in run.scored if t.day == first_day[t.account_id])
-    return (f"{n:,} transactions ({pct(n / len(run.scored))}) are on their account's first day,"
-            " so the amount rule has no history to compare with.")
+    n = sum(1 for t in run.scored
+            if t.amount != 0 and run.reference[t.plaid_transaction_id].amount_history == 0)
+    return (f"{n:,} transactions ({pct(n / len(run.scored))}) had fewer than"
+            f" {MIN_AMOUNT_HISTORY} earlier transactions in their direction to compare with,"
+            " so the amount rule couldn't score them.")
 
 
 def cross_check(run: Run) -> list[str]:
-    reference = R.score_all(run.txns)
+    reference = run.reference
     mismatches = [
         pid for pid in (t.plaid_transaction_id for t in run.scored)
         if (float(run.stored[pid].risk_score), run.stored[pid].risk_level, run.fired[pid])

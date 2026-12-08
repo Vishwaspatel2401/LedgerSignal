@@ -332,18 +332,20 @@ Latest run ([full report](docs/results/ieee-cis.md)), flagging MEDIUM or HIGH:
 
 | | Result |
 |---|---|
-| Flagged | 14.2% of transactions |
-| Precision | **6.8%**, 1.9x the 3.5% you'd get flagging at random |
-| Recall | **27.4%** of fraud flagged |
+| Flagged | 13.2% of transactions |
+| Precision | **7.1%**, 2.0x the 3.5% you'd get flagging at random |
+| Recall | **26.8%** of fraud flagged |
 | Cross-check | a separate in-memory implementation of the rules agrees on all 590,540 |
-| Speed | 810 transactions/s through Kafka (3 instances); 1.3 ms median to score one |
+| Speed | 784 transactions/s through Kafka (3 instances); 1.4 ms median to score one |
 
 What it shows:
-- **Velocity does almost all the work** (7.2% precision). The large-amount rules do worse than
-  random on this data (2.5–2.9%), so a "big for this account" purchase isn't a fraud signal here.
-  HIGH (which needs a large amount) is therefore not useful on its own.
+- **Velocity does almost all the work** (7.2% precision). The large-amount rules were worse than
+  random (2.5–2.9%) until they needed 5 earlier transactions and compared like with like
+  (decision 60): now 3.7–4.2%, just above random. That also means the amount rule can't score
+  80% of these transactions, whose accounts are too new, so HIGH (which needs a large amount) is
+  rare and not useful on its own.
 - **The account definition matters as much as the rules.** The dataset has no account ID. Using
-  `card1` alone gives 1.1x random; card + billing address + the card's first-use day gives 1.9x
+  `card1` alone gives 1.1x random; card + billing address + the card's first-use day gives 2.0x
   ([decision 53](docs/decisions.md)).
 - **Real volume found two bugs** that demo data never could: a missing index (58 ms → 1 ms per
   score, decision 54) and a rounding error that missed amounts of exactly 3x (decision 55).
@@ -380,22 +382,30 @@ Latest run ([full report](docs/results/berka.md)):
 
 | | Result |
 |---|---|
-| Flagged MEDIUM or HIGH | 4.8% of transactions (HIGH: 0.2%), down from 6.6% |
-| Alert load | 0.27 alerts per account per active month (was 0.37); 22% of account-months get one |
-| Accounts flagged at least once | 4,494 of 4,500 |
+| Flagged MEDIUM or HIGH | **1.3%** of transactions, down from 6.6% at the first run |
+| Alert load | 0.07 alerts per account per active month (was 0.37); 5.8% of account-months get one |
+| Accounts flagged at least once | 3,402 of 4,500 (75.6%, was 99.7%) |
 | Cross-check | the in-memory rules agree on all 1,056,320 |
-| Speed | 730 transactions/s through Kafka (3 instances); 1.2 ms median to score one |
+| Speed | 752 transactions/s through Kafka (3 instances); 1.5 ms median to score one |
 
 What it shows:
-- **Almost every customer would still get an alert.** At 0.27 a month, 99.9% of accounts are
-  flagged at some point. On IEEE-CIS that flag rate bought 1.9x random precision, so most of these alerts
-  would be noise.
-- **One average for money in and out was wrong both ways.** Money in was flagged six times as
-  often as money out (13.4% against 2.3%): small monthly interest credits pulled the average down,
-  so salary-sized deposits looked large, while large deposits hid unusual spending. Each direction
-  now has its own baseline ([decision 59](docs/decisions.md)): 4.8% each, IEEE-CIS (all purchases)
-  unchanged. Most of what's left comes from tiny fee and interest rows dragging the averages down;
-  without them in the baselines it would be about 2%.
+- **False alarms fell by 80% over two fixes, measured on both datasets each time.** The first
+  run flagged 6.6% and nearly every customer. Each fix was checked against IEEE-CIS too, so
+  fewer alerts didn't quietly cost the fraud it catches:
+
+  | Amount rule compares with | Berka flagged | IEEE-CIS precision / recall |
+  |---|---|---|
+  | All earlier transactions | 6.6% | 6.8% / 27.4% |
+  | Same direction (money in vs out) | 4.8% | 6.8% / 27.4% |
+  | Same category and direction, at least 5 | **1.3%** | **7.1% / 26.8%** |
+- **"Typical for this account" has to mean typical for this kind of transaction.** One average
+  over money in and out let small interest credits make every salary look large, and large
+  salaries hide unusual spending ([decision 59](docs/decisions.md)). Within one direction, a
+  monthly 5.00 fee and a 1,000 cash withdrawal still don't belong in one average. Now a
+  transaction is compared with its own category, falling back to its direction for a new
+  category, so a large first purchase somewhere new is still caught ([decision 60](docs/decisions.md)).
+  A median looked like the fix and made it 4x worse in a what-if: the tiny rows aren't
+  outliers, they're most of the history.
 - **Long histories made scoring slow, and found a consumer bug.** Berka accounts have a median
   of 208 transactions. The index found an account's rows, but each one was then fetched from the
   table: 4 ms a score and 285/s. A covering index answers the rules from the index alone: 741/s,

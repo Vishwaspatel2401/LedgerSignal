@@ -77,6 +77,7 @@ group them by area, so they aren't always in numeric order.
 | 57 | The history index covers every column the rules read, so they never touch the table | Risk |
 | 58 | A commit refused by a rebalance is skipped, not fatal | Reliability |
 | 59 | Money in and money out each have their own amount baseline | Risk |
+| 60 | Compare an amount with its own category, fall back to its direction, and need 5 earlier | Risk |
 
 ---
 
@@ -1238,3 +1239,54 @@ definition, but it's more alerts on the spending side.
 still pull each average down: removing them from the Berka baselines in a what-if takes money in
 from 4.8% to 1.9% and money out from 4.8% to 2.6%. A median instead of a mean, and a minimum number
 of earlier transactions before the rule fires, would both address it without category lists.
+
+**Revisited:** decision 60. The median turned out to be wrong; the category was the fix.
+
+### 60. Compare an amount with its own category, fall back to its direction, and need 5 earlier
+
+**Decision:** the large-amount rule compares a transaction with the mean of the account's earlier
+transactions in the same category and direction, if there are at least 5 of them
+(`MIN_AMOUNT_HISTORY`). Otherwise it uses all earlier transactions in the same direction, if there
+are at least 5. Otherwise it doesn't fire. The reason names what it compared with and how many
+("6.0x this account's average outgoing FOOD_AND_DRINK transaction (5 earlier)").
+
+**Why:** after decision 59, Berka still flagged 4.8% each way, and a what-if showed it was tiny fee
+and interest rows dragging the averages down. Comparing each transaction with its own kind removes
+that without a list of "bookkeeping" categories, and the minimum stops one or two transactions from
+defining "typical". The fallback exists because a category the account has never used has no
+history: without it, a large first purchase somewhere new, a classic fraud pattern, would only get
+the new-category points. In the what-if, the category baseline alone flagged 0 of 15 such Berka
+transactions; with the fallback, 14 (the 15th differs only by same-day history, which the rule
+ignores).
+
+**How it was chosen:** every option was scored in memory on both full datasets with the reference
+rules, after checking the harness reproduced the shipped numbers exactly:
+
+| Amount baseline (mean unless stated) | Berka flagged | IEEE-CIS precision / recall |
+|---|---|---|
+| Same direction, as shipped in decision 59 | 4.8% | 6.8% / 27.4% |
+| Same direction, at least 5 earlier | 4.0% | 7.1% / 26.9% |
+| Same direction, **median**, at least 5 | 20.6% | 7.0% / 27.4% |
+| Same category and direction, at least 5, no fallback | 1.1% | 7.1% / 26.8% |
+| **Same category, fallback to direction, at least 5** | **1.3%** | **7.1% / 26.8%** |
+
+The median was the original plan (decision 59's "revisit when") and the what-if killed it. A median
+ignores a few outliers, but on Berka the tiny rows aren't outliers: most accounts get an interest
+credit every month, so the median deposit *is* an interest credit and every real deposit is many
+times it (money in flagged at 31%).
+
+**Result through the real pipeline:** Berka 6.6% → 1.3% flagged since the first run (0.07 alerts per
+account-month, 75.6% of accounts ever flagged, was 99.7%). IEEE-CIS precision 6.8% → 7.1% (2.0x
+random), recall 27.4% → 26.8%; the amount rules alone went from worse than random (2.5–2.9%) to just
+above it (3.7–4.2%). 0 cross-check disagreements on both. Dev data: 78 level changes, 75 of them down.
+
+**Trade-off:** the amount rule needs history it often doesn't have. It can't score 79.6% of IEEE-CIS
+transactions (was 56.1% with no history at all), because most of those accounts are new; on Berka,
+4.3% (was 0.4%). A new customer's first few large transactions are never flagged as large. Up to two
+history queries per score instead of one (both index-only). Fine-grained categories (Plaid has
+hundreds) make category baselines thinner, so the fallback will be used more on real Plaid data
+than on Berka's 12 categories.
+
+**Revisit when:** new accounts matter: a population baseline (what's typical for this category
+across all accounts) could cover the first few transactions. Or when Plaid's detailed categories
+are used: then compare at the primary-category level.

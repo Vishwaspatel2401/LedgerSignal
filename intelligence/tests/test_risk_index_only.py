@@ -58,8 +58,10 @@ def test_history_queries_are_index_only(db_session):
     finally:
         event.remove(conn, "before_cursor_execute", record)
 
-    # Amount (sum and count), velocity (same day), new category.
-    assert len(history_queries) == 3, [q for q, _ in history_queries]
+    # Amount in this category, amount in this direction (the category has
+    # fewer than MIN_AMOUNT_HISTORY rows, so it falls back), velocity (same
+    # day), new category.
+    assert len(history_queries) == 4, [q for q, _ in history_queries]
 
     conn.execute(text("SET LOCAL enable_seqscan = off"))
     conn.execute(text("SET LOCAL enable_bitmapscan = off"))
