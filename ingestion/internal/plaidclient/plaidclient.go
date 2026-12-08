@@ -122,6 +122,42 @@ func CreateSandboxPublicToken(ctx context.Context, client *plaid.APIClient) (str
 	return resp.GetPublicToken(), nil
 }
 
+// CreateSandboxPublicTokenForUser is CreateSandboxPublicToken for one of
+// Plaid's special Sandbox test users, such as "user_transactions_dynamic",
+// whose transactions change each time RefreshTransactions is called. Those
+// users accept any non-blank password.
+func CreateSandboxPublicTokenForUser(ctx context.Context, client *plaid.APIClient, username string) (string, error) {
+	options := plaid.NewSandboxPublicTokenCreateRequestOptions()
+	options.SetOverrideUsername(username)
+	options.SetOverridePassword("pass_good")
+
+	request := plaid.NewSandboxPublicTokenCreateRequest(
+		"ins_109508", // First Platypus Bank: a non-OAuth test bank, so the override is honoured
+		[]plaid.Products{plaid.PRODUCTS_TRANSACTIONS},
+	)
+	request.SetOptions(*options)
+
+	resp, _, err := client.PlaidApi.SandboxPublicTokenCreate(ctx).
+		SandboxPublicTokenCreateRequest(*request).
+		Execute()
+	if err != nil {
+		return "", err
+	}
+	return resp.GetPublicToken(), nil
+}
+
+// RefreshTransactions asks Plaid to check the bank for new transactions now,
+// instead of waiting for its regular schedule. In Sandbox, for the
+// "user_transactions_dynamic" user, this creates new pending transactions
+// and posts earlier pending ones, which is how we test pending -> posted
+// against real Plaid.
+func RefreshTransactions(ctx context.Context, client *plaid.APIClient, accessToken string) error {
+	_, _, err := client.PlaidApi.TransactionsRefresh(ctx).
+		TransactionsRefreshRequest(*plaid.NewTransactionsRefreshRequest(accessToken)).
+		Execute()
+	return err
+}
+
 // CustomSandboxTransaction describes one transaction to seed into a Plaid
 // Sandbox custom test user's account. Field names/shapes mirror what Plaid's
 // Sandbox Custom Users feature expects in its JSON config — see

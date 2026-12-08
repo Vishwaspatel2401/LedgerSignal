@@ -250,3 +250,48 @@ func TestFireSandboxWebhook_Success(t *testing.T) {
 		t.Errorf("expected webhook_code %q in request body, got %v", "SYNC_UPDATES_AVAILABLE", gotBody["webhook_code"])
 	}
 }
+
+func TestCreateSandboxPublicTokenForUser_SendsUsernameOverride(t *testing.T) {
+	var gotBody map[string]interface{}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"public_token":"public-sandbox-dyn","request_id":"req-1"}`))
+	})
+
+	token, err := CreateSandboxPublicTokenForUser(context.Background(), client, "user_transactions_dynamic")
+	if err != nil {
+		t.Fatalf("CreateSandboxPublicTokenForUser returned an error: %v", err)
+	}
+	if token != "public-sandbox-dyn" {
+		t.Errorf("expected public token %q, got %q", "public-sandbox-dyn", token)
+	}
+	options, _ := gotBody["options"].(map[string]interface{})
+	if options["override_username"] != "user_transactions_dynamic" {
+		t.Errorf("expected override_username in options, got %v", gotBody["options"])
+	}
+	if options["override_password"] == "" || options["override_password"] == nil {
+		t.Errorf("expected a non-blank override_password, got %v", options["override_password"])
+	}
+}
+
+func TestRefreshTransactions_SendsAccessToken(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]interface{}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"request_id":"req-1"}`))
+	})
+
+	if err := RefreshTransactions(context.Background(), client, "access-sandbox-xyz"); err != nil {
+		t.Fatalf("RefreshTransactions returned an error: %v", err)
+	}
+	if gotPath != "/transactions/refresh" {
+		t.Errorf("expected a call to /transactions/refresh, got %s", gotPath)
+	}
+	if gotBody["access_token"] != "access-sandbox-xyz" {
+		t.Errorf("expected access_token in body, got %v", gotBody["access_token"])
+	}
+}
