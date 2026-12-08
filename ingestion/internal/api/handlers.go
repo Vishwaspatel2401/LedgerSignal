@@ -55,48 +55,10 @@ func (s *Server) fetchWebhookVerificationKey(ctx context.Context, keyID string) 
 	return plaidclient.GetWebhookVerificationKey(ctx, s.Plaid, keyID)
 }
 
-// SyncItemTransactions is the actual "pull transactions and store them" logic,
-// pulled out of HandleSyncTransactions so it isn't tied to any HTTP request.
-// It's a plain function (not a Server method) so it can be called two ways:
-// directly from a Server method (passing s.Plaid, s.DB, s.Producer), or from a
-// worker pool's HandlerFunc closure in main.go, which has its own references
-// to the same dependencies without needing a Server at all.
-//
-// As of Phase 4, every successfully stored transaction is also published to
-// Kafka as a NormalizedTransactionEvent. If publishing fails, this function
-// returns the error just like a DB or Plaid failure would — which means the
-// worker pool's existing retry-with-backoff logic (Phase 3) automatically
-// covers Kafka publish failures too, with no new retry code needed here.
-func SyncItemTransactions(ctx context.Context, plaidClient *plaid.APIClient, db *pgxpool.Pool, producer *kafkaproducer.Producer, itemID string) (stored int, hasMore bool, err error) {
-	accessToken, err := storage.GetAccessToken(ctx, db, itemID)
-	if err != nil {
-		return 0, false, err
-	}
-
-	added, hasMore, err := plaidclient.SyncTransactions(ctx, plaidClient, accessToken)
-	if err != nil {
-		return 0, false, err
-	}
-
-	for _, txn := range added {
-		if err := storage.SaveTransaction(ctx, db, itemID, txn); err != nil {
-			return stored, hasMore, err
-		}
-
-		if err := publishTransactionEvent(ctx, producer, txn); err != nil {
-			return stored, hasMore, err
-		}
-
-		stored++
-	}
-
-	return stored, hasMore, nil
-}
-
 // publishTransactionEvent builds a NormalizedTransactionEvent from one raw
 // Plaid transaction and publishes it. Kept separate from SyncItemTransactions
 // just to keep that function's main loop readable.
-func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Producer, txn plaid.Transaction) error {
+func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Producer, txn plaid.Transaction, eventType string) error {
 	rawPayload, err := json.Marshal(txn)
 	if err != nil {
 		return err
@@ -126,7 +88,7 @@ func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Produc
 
 	event := events.NormalizedTransactionEvent{
 		SchemaVersion:        2,
-		EventType:            events.EventTypeAdded, // modified/removed come in Step 2
+		EventType:            eventType,
 		AccountID:            txn.GetAccountId(),
 		PlaidTransactionID:   txn.GetTransactionId(),
 		Amount:               amount,
@@ -319,19 +281,14 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 
 	// All the real work now lives in SyncItemTransactions, shared with the
 	// worker pool — this handler is just the HTTP wrapper around it.
-	stored, hasMore, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, s.Producer, itemID)
+	result, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, s.Producer, itemID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	// map[string]interface{} allows mixed value types in one map (a number and a boolean here),
-	// unlike map[string]string used in the other handlers, which only allows string values.
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"stored":   stored,
-		"has_more": hasMore,
-	})
+	json.NewEncoder(w).Encode(result)
 }
 
 // HandleWebhook is the real endpoint Plaid calls automatically — no curl, no

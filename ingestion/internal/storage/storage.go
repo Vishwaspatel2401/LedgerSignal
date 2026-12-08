@@ -6,7 +6,8 @@ package storage
 import (
 	"context"
 	"encoding/json" // lets us convert a Go struct into JSON bytes (json.Marshal)
-	"time"          // lets us parse a plain date string into a real date/time value
+	"errors"
+	"time" // lets us parse a plain date string into a real date/time value
 
 	"github.com/jackc/pgx/v5"             // for the pgx.Row type used in the DBPool interface below
 	"github.com/jackc/pgx/v5/pgconn"      // for pgconn.CommandTag, Exec's result type
@@ -120,6 +121,13 @@ func SaveTransaction(ctx context.Context, pool DBPool, itemID string, txn plaid.
 		return err
 	}
 
+	// A posted transaction points at the pending one it replaced. nil is
+	// stored as NULL, which is different from an empty string.
+	var pendingTransactionID *string
+	if id := txn.GetPendingTransactionId(); id != "" {
+		pendingTransactionID = &id
+	}
+
 	// The main upsert: insert a new row, or if plaid_transaction_id already exists,
 	// update every column instead of erroring out. EXCLUDED refers to the row we
 	// attempted to insert — "set this column to the new value we were trying to insert."
@@ -127,8 +135,8 @@ func SaveTransaction(ctx context.Context, pool DBPool, itemID string, txn plaid.
 		`INSERT INTO transactions (
 			item_id, account_id, plaid_transaction_id, raw_payload,
 			amount, iso_currency_code, merchant_name, category,
-			transaction_date, pending, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+			transaction_date, pending, pending_transaction_id, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
 		ON CONFLICT (plaid_transaction_id) DO UPDATE SET
 			raw_payload = EXCLUDED.raw_payload,
 			amount = EXCLUDED.amount,
@@ -137,8 +145,11 @@ func SaveTransaction(ctx context.Context, pool DBPool, itemID string, txn plaid.
 			category = EXCLUDED.category,
 			transaction_date = EXCLUDED.transaction_date,
 			pending = EXCLUDED.pending,
+			pending_transaction_id = EXCLUDED.pending_transaction_id,
+			-- Plaid listing it in added or modified means it's live.
+			removed_at = NULL,
 			updated_at = now()`,
-		// These arguments fill $1 through $10, in order, matching the column list above.
+		// These arguments fill $1 through $11, in order, matching the column list above.
 		itemID,
 		txn.GetAccountId(),
 		txn.GetTransactionId(),
@@ -149,6 +160,49 @@ func SaveTransaction(ctx context.Context, pool DBPool, itemID string, txn plaid.
 		category,
 		transactionDate,
 		txn.GetPending(),
+		pendingTransactionID,
 	)
 	return err
+}
+
+// GetSyncCursor returns where this item's last /transactions/sync finished.
+// An empty string means the item has never been synced.
+func GetSyncCursor(ctx context.Context, pool DBPool, itemID string) (string, error) {
+	var cursor string
+	err := pool.QueryRow(ctx,
+		"SELECT COALESCE(sync_cursor, '') FROM items WHERE item_id = $1", itemID,
+	).Scan(&cursor)
+	return cursor, err
+}
+
+// SaveSyncCursor records where the next sync should start. Call it only after
+// every change from that sync has been stored and published.
+func SaveSyncCursor(ctx context.Context, pool DBPool, itemID, cursor string) error {
+	_, err := pool.Exec(ctx,
+		"UPDATE items SET sync_cursor = $2 WHERE item_id = $1",
+		itemID, cursor,
+	)
+	return err
+}
+
+// MarkTransactionRemoved soft-deletes a transaction Plaid listed in `removed`
+// and returns its stored raw_payload, so the caller can publish a removal event.
+// found is false if we never stored that transaction, which is normal: a
+// pending transaction can appear and disappear between two syncs.
+// COALESCE keeps the first removal time if the same removal is applied twice.
+func MarkTransactionRemoved(ctx context.Context, pool DBPool, plaidTransactionID string) (rawPayload []byte, found bool, err error) {
+	err = pool.QueryRow(ctx,
+		`UPDATE transactions
+		SET removed_at = COALESCE(removed_at, now()), updated_at = now()
+		WHERE plaid_transaction_id = $1
+		RETURNING raw_payload`,
+		plaidTransactionID,
+	).Scan(&rawPayload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return rawPayload, true, nil
 }

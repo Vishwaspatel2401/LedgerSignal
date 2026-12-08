@@ -123,7 +123,7 @@ func main() {
 	// db, and producer from this surrounding scope, so every worker can call
 	// the real sync logic without needing a Server instance at all.
 	pool := worker.NewPool(syncWorkerCount, syncQueueSize, syncMaxAttempts, syncBaseDelay, func(ctx context.Context, job worker.Job) error {
-		_, _, err := api.SyncItemTransactions(ctx, plaidClient, db, producer, job.ItemID)
+		_, err := api.SyncItemTransactions(ctx, plaidClient, db, producer, job.ItemID)
 		return err
 	})
 

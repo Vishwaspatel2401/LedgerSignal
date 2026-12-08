@@ -3,6 +3,7 @@ package plaidclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -115,39 +116,104 @@ func TestCreateSandboxPublicToken_Success(t *testing.T) {
 	}
 }
 
-func TestSyncTransactions_Success(t *testing.T) {
-	body := `{
-		"added": [
-			{
-				"account_id": "acct-1",
-				"transaction_id": "txn-1",
-				"amount": 5.4,
-				"iso_currency_code": "USD",
-				"date": "2026-08-12",
-				"name": "Uber",
-				"pending": false,
-				"personal_finance_category": {"primary": "TRANSPORTATION", "detailed": "TRANSPORTATION_TAXIS"}
-			}
-		],
-		"modified": [],
-		"removed": [],
-		"next_cursor": "cursor-abc",
-		"has_more": false
-	}`
-	client := newTestClient(t, jsonHandler(http.StatusOK, body))
+func TestSyncTransactionsPage_ReturnsWholePage(t *testing.T) {
+	var gotBody map[string]interface{}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{
+			"added": [
+				{"account_id": "acct-1", "transaction_id": "txn-new", "amount": 5.4, "iso_currency_code": "USD", "date": "2026-08-12", "name": "Uber", "pending": false}
+			],
+			"modified": [
+				{"account_id": "acct-1", "transaction_id": "txn-changed", "amount": 12.0, "iso_currency_code": "USD", "date": "2026-08-10", "name": "Hotel", "pending": false}
+			],
+			"removed": [
+				{"account_id": "acct-1", "transaction_id": "txn-gone"}
+			],
+			"next_cursor": "cursor-2",
+			"has_more": true,
+			"request_id": "req-1"
+		}`))
+	})
 
-	added, hasMore, err := SyncTransactions(context.Background(), client, "access-sandbox-xyz")
+	page, err := SyncTransactionsPage(context.Background(), client, "access-sandbox-xyz", "cursor-1")
 	if err != nil {
-		t.Fatalf("SyncTransactions returned an error: %v", err)
+		t.Fatalf("SyncTransactionsPage returned an error: %v", err)
 	}
-	if hasMore {
-		t.Error("expected has_more to be false")
+
+	// The request must carry the cursor we passed in and ask for the biggest page.
+	if gotBody["cursor"] != "cursor-1" {
+		t.Errorf("expected request cursor %q, got %v", "cursor-1", gotBody["cursor"])
 	}
-	if len(added) != 1 {
-		t.Fatalf("expected 1 transaction, got %d", len(added))
+	if gotBody["count"] != float64(syncPageSize) {
+		t.Errorf("expected request count %d, got %v", syncPageSize, gotBody["count"])
 	}
-	if added[0].GetTransactionId() != "txn-1" {
-		t.Errorf("expected transaction_id %q, got %q", "txn-1", added[0].GetTransactionId())
+
+	// All three lists and both paging fields must come back, not just `added`.
+	if len(page.Added) != 1 || page.Added[0].GetTransactionId() != "txn-new" {
+		t.Errorf("unexpected added: %+v", page.Added)
+	}
+	if len(page.Modified) != 1 || page.Modified[0].GetTransactionId() != "txn-changed" {
+		t.Errorf("unexpected modified: %+v", page.Modified)
+	}
+	if len(page.Removed) != 1 || page.Removed[0].GetTransactionId() != "txn-gone" {
+		t.Errorf("unexpected removed: %+v", page.Removed)
+	}
+	if page.NextCursor != "cursor-2" {
+		t.Errorf("expected next cursor %q, got %q", "cursor-2", page.NextCursor)
+	}
+	if !page.HasMore {
+		t.Error("expected has_more to be true")
+	}
+}
+
+func TestSyncTransactionsPage_FirstSyncSendsNoCursor(t *testing.T) {
+	var gotBody map[string]interface{}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"added": [], "modified": [], "removed": [], "next_cursor": "cursor-1", "has_more": false, "request_id": "req-1"}`))
+	})
+
+	if _, err := SyncTransactionsPage(context.Background(), client, "access-sandbox-xyz", ""); err != nil {
+		t.Fatalf("SyncTransactionsPage returned an error: %v", err)
+	}
+	if _, sent := gotBody["cursor"]; sent {
+		t.Errorf("expected no cursor on a first sync, got %v", gotBody["cursor"])
+	}
+}
+
+func TestSyncTransactionsPage_MutationDuringPagination(t *testing.T) {
+	client := newTestClient(t, jsonHandler(http.StatusBadRequest, `{
+		"error_type": "TRANSACTIONS_ERROR",
+		"error_code": "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
+		"error_message": "Underlying transaction data changed since last page was fetched. Please restart pagination from last update.",
+		"display_message": null,
+		"request_id": "req-1"
+	}`))
+
+	_, err := SyncTransactionsPage(context.Background(), client, "access-sandbox-xyz", "cursor-1")
+	if !errors.Is(err, ErrSyncMutation) {
+		t.Fatalf("expected ErrSyncMutation, got %v", err)
+	}
+}
+
+func TestSyncTransactionsPage_OtherErrorsAreNotMutation(t *testing.T) {
+	client := newTestClient(t, jsonHandler(http.StatusBadRequest, `{
+		"error_type": "ITEM_ERROR",
+		"error_code": "ITEM_LOGIN_REQUIRED",
+		"error_message": "the login details of this item have changed",
+		"display_message": null,
+		"request_id": "req-1"
+	}`))
+
+	_, err := SyncTransactionsPage(context.Background(), client, "access-sandbox-xyz", "cursor-1")
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if errors.Is(err, ErrSyncMutation) {
+		t.Fatal("ITEM_LOGIN_REQUIRED must not be treated as a mutation during pagination")
 	}
 }
 

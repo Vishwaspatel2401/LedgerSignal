@@ -44,6 +44,9 @@ group them by area, so they aren't always in numeric order.
 | 24 | Pin infrastructure image versions | Infrastructure |
 | 25 | Removed transactions are soft-deleted | Transactions sync |
 | 26 | No foreign key on `pending_transaction_id` | Transactions sync |
+| 27 | The Plaid client fetches one page; the sync logic owns the loop | Transactions sync |
+| 28 | Sync order: fetch everything, apply in one DB transaction, publish, save the cursor last | Transactions sync |
+| 29 | Removal events are built from the stored copy of the transaction | Transactions sync |
 
 ---
 
@@ -385,6 +388,12 @@ event is missing.
 **Revisit when:** Phase 2. Use a transactional outbox: write the event to an `outbox` table in the
 same database transaction, and have a relay publish from that table.
 
+**Update, Phase 1 Step 2:** with the sync cursor in place, this gap is much smaller. See decision 28.
+The cursor is saved only *after* every event is published, so a crash between the commit and the
+publish leaves the old cursor in place. The retry fetches the same changes again and republishes
+them. The cost is an extra Plaid call and possible duplicate events, never a lost one. The outbox
+is still the cleaner fix, because it doesn't depend on Plaid returning the same changes twice.
+
 ---
 
 ## CI and workflow (Phase 1)
@@ -450,3 +459,60 @@ partial index on live rows.
 
 **Trade-off:** The database can't guarantee the link points at a real row. Code that follows it must
 handle "not found".
+
+### 27. The Plaid client fetches one page; the sync logic owns the loop
+
+**Decision:** `plaidclient.SyncTransactionsPage` makes exactly one `/transactions/sync` call and
+returns everything in it: `added`, `modified`, `removed`, `next_cursor` and `has_more`. Looping over
+pages, restarting after a mutation, and saving the cursor all live in the sync logic that calls it.
+Plaid's `TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION` error becomes a Go sentinel error,
+`ErrSyncMutation`, that callers check with `errors.Is`. Each request asks for 500 transactions, the
+largest page Plaid allows.
+
+**Why:**
+- The client stays a thin, easily tested wrapper around one HTTP call.
+- The rules that matter ("restart from the original cursor", "save the cursor last") sit in one place, where they can be tested with scripted fake pages.
+- Callers never have to parse Plaid's error JSON.
+- Removed transactions are kept as Plaid's full `RemovedTransaction`, not just their IDs, because the Kafka event for a removal still needs the `account_id` as its key.
+
+**Trade-off:** A larger page size means more memory per call, and a longer gap between saves on a
+first sync.
+
+**Revisit when:** a single item's history is big enough that holding all of its pages in memory at
+once becomes a problem.
+
+### 28. Sync order: fetch everything, apply in one DB transaction, publish, save the cursor last
+
+**Decision:** `SyncItemTransactions` runs four steps in a fixed order:
+1. Fetch every page since the saved cursor. If Plaid reports a mutation, restart from the original cursor, at most 3 times.
+2. Apply all the changes in one Postgres transaction: added, then modified, then removed.
+3. Publish one Kafka event per change.
+4. Save the new cursor.
+
+**Why:**
+- **Cursor last:** a failure at any earlier step leaves the old cursor, so the worker's retry fetches the same changes again. Re-applying them is harmless, because saves are upserts and a removal keeps its first timestamp. Nothing is lost; the worst case is a duplicate event, and consumers are idempotent.
+- **One database transaction:** readers never see half a sync. For pending → posted, the posted transaction is added and the pending one removed in the same commit, so there's no moment where both count towards a total.
+- **Fetch everything before writing anything:** a mutation mid-pagination means throwing pages away, and that's only easy if nothing has been written yet.
+- **Added, then modified, then removed:** a transaction added and then removed within one sync ends up removed.
+
+**Trade-off:**
+- Every page of a sync is held in memory before anything is written. That's fine for normal incremental syncs; a first sync of a very long history is the largest case.
+- The cursor isn't saved in the same database transaction as the changes. That's deliberate: it has to wait until after publishing.
+- A failure after the commit means the retry re-fetches from Plaid.
+
+**Revisit when:** first syncs get big enough for memory to matter (then apply and publish page by
+page, still saving the cursor only at the end), or when the outbox arrives (decision 21).
+
+### 29. Removal events are built from the stored copy of the transaction
+
+**Decision:** Plaid's `removed` list only gives a transaction ID and account ID. To publish a
+`removed` event that still matches the schema (amount, currency, date and so on), the
+`UPDATE ... RETURNING raw_payload` that marks the row removed also hands back the stored Plaid
+transaction, and the event is built from that. If we never stored the transaction, no event is
+published.
+
+**Why:** It needs no schema change. Every event type has the same shape, so consumers handle them
+the same way. It also costs no extra query.
+
+**Trade-off:** A removal event carries the last version we stored, not anything new from Plaid.
+That's correct, because there is nothing newer: the transaction is gone.
