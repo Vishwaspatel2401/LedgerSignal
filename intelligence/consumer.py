@@ -54,6 +54,14 @@ async def _handle_message(raw_value: bytes) -> None:
         logger.exception("failed to parse Kafka message as NormalizedTransactionEvent, skipping")
         return
 
+    if event.event_type == "removed":
+        # The transaction no longer exists at the bank (e.g. a pending one
+        # that posted under a new ID). There's nothing to score. Its old
+        # risk signal is kept for history, and every query hides it through
+        # transactions.removed_at.
+        logger.info("skipping removed transaction plaid_transaction_id=%s", event.plaid_transaction_id)
+        return
+
     try:
         # SQLAlchemy + psycopg2 here are synchronous (blocking) calls, but
         # this whole function runs inside aiokafka's asyncio event loop.

@@ -47,6 +47,8 @@ group them by area, so they aren't always in numeric order.
 | 27 | The Plaid client fetches one page; the sync logic owns the loop | Transactions sync |
 | 28 | Sync order: fetch everything, apply in one DB transaction, publish, save the cursor last | Transactions sync |
 | 29 | Removal events are built from the stored copy of the transaction | Transactions sync |
+| 30 | Removed transactions are not re-scored; their old risk signal is kept | Risk |
+| 31 | Python database tests run in a throwaway schema inside a rolled-back transaction | Testing |
 
 ---
 
@@ -516,3 +518,42 @@ the same way. It also costs no extra query.
 
 **Trade-off:** A removal event carries the last version we stored, not anything new from Plaid.
 That's correct, because there is nothing newer: the transaction is gone.
+
+### 30. Removed transactions are not re-scored; their old risk signal is kept
+
+**Decision:** The consumer skips `removed` events without scoring them. The transaction's existing
+`risk_signals` row stays. Every Python rule and query filters transactions with `is_live()`
+(`removed_at IS NULL`), so removed transactions and their signals disappear from the risk engine's
+history, totals, the dashboard and the MCP tools.
+
+**Why:** There's nothing to score, because the transaction no longer exists. Keeping the old signal
+preserves the history ("this pending charge was flagged HIGH before it posted"). Putting the filter in
+one helper, `is_live()`, makes it hard to forget in a new query.
+
+**Trade-off:**
+- Every new query has to remember `is_live()`. Tests cover the existing ones; a future query could still miss it.
+- For an outer join (`list_accounts`), the condition has to go in the `JOIN ... ON`, not in `WHERE`. A `WHERE` would silently drop items whose transactions were all removed.
+
+**Revisit when:** reads get complicated enough to justify a database view of live transactions that
+queries use instead of the table.
+
+### 31. Python database tests run in a throwaway schema inside a rolled-back transaction
+
+**Decision:** The `db_session` fixture opens a transaction on the real Postgres, creates a schema
+with a random name, sets `search_path` to it, creates the tables from the SQLAlchemy models, and
+rolls everything back at the end. CI starts Postgres from the same `docker-compose.yml`. A missing
+database skips the tests on a laptop but fails them in CI.
+
+**Why:**
+- The bugs this guards against are SQL bugs (a missing filter, a `WHERE` versus `ON` on an outer join), so the tests need a real Postgres.
+  - Mocks can't catch them.
+  - SQLite behaves differently from Postgres.
+- The random schema means tests never see or change the dev database's data, even when run against it.
+- Postgres DDL is transactional, so the rollback even removes the tables. Nothing is left behind.
+
+**Trade-off:**
+- The tables come from the Python models, not from Go's migrations, so the test schema can drift from the real one. It has no foreign keys, for example.
+- The Python CI job now needs Docker and takes longer.
+
+**Revisit when:** the schemas drift in a way that matters. Then run Go's migrations into the test
+schema instead of `create_all`.

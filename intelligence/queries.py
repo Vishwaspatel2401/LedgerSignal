@@ -11,10 +11,10 @@ a real database, and lets callers control the session's lifetime.
 import re
 from datetime import date, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
-from .models import Item, RiskSignal, Transaction
+from .models import Item, RiskSignal, Transaction, is_live
 
 # Pulls the "3.4x" back out of risk_engine's own reason string ("Amount is
 # 3.4x this account's average transaction size") rather than storing the
@@ -63,7 +63,7 @@ def query_spending_by_category(
     the same normalized category storage.go writes on the Go side."""
     q = session.query(
         func.sum(Transaction.amount), func.count(Transaction.id)
-    ).filter(Transaction.category == category)
+    ).filter(Transaction.category == category, is_live())
 
     if start_date is not None:
         q = q.filter(Transaction.transaction_date >= start_date)
@@ -86,7 +86,7 @@ def get_flagged_transactions(
     rows = (
         session.query(RiskSignal, Transaction)
         .join(Transaction, RiskSignal.plaid_transaction_id == Transaction.plaid_transaction_id)
-        .filter(RiskSignal.risk_level == risk_level)
+        .filter(RiskSignal.risk_level == risk_level, is_live())
         .order_by(RiskSignal.created_at.desc())
         .limit(limit)
         .all()
@@ -115,6 +115,7 @@ def list_recent_transactions(session: Session, limit: int = 50) -> list[dict]:
     rows = (
         session.query(Transaction, RiskSignal)
         .outerjoin(RiskSignal, RiskSignal.plaid_transaction_id == Transaction.plaid_transaction_id)
+        .filter(is_live())
         .order_by(Transaction.transaction_date.desc())
         .limit(limit)
         .all()
@@ -142,7 +143,10 @@ def list_accounts(session: Session) -> list[dict]:
     itself (Item has no column for it at all)."""
     rows = (
         session.query(Item, func.count(Transaction.id))
-        .outerjoin(Transaction, Transaction.item_id == Item.item_id)
+        # is_live() goes in the JOIN condition, not a WHERE: a WHERE would
+        # drop every item whose transactions were all removed (or that has
+        # none yet), instead of listing it with a count of 0.
+        .outerjoin(Transaction, and_(Transaction.item_id == Item.item_id, is_live()))
         .group_by(Item.id)
         .order_by(Item.created_at.desc())
         .all()
@@ -165,7 +169,12 @@ def get_summary_stats(session: Session) -> dict:
     seven_days_ago = date.today() - timedelta(days=7)
     flagged_7d = (
         session.query(RiskSignal.risk_level, func.count(RiskSignal.id))
-        .filter(RiskSignal.created_at >= seven_days_ago, RiskSignal.risk_level.in_(["MEDIUM", "HIGH"]))
+        .join(Transaction, Transaction.plaid_transaction_id == RiskSignal.plaid_transaction_id)
+        .filter(
+            RiskSignal.created_at >= seven_days_ago,
+            RiskSignal.risk_level.in_(["MEDIUM", "HIGH"]),
+            is_live(),
+        )
         .group_by(RiskSignal.risk_level)
         .all()
     )
@@ -176,7 +185,7 @@ def get_summary_stats(session: Session) -> dict:
     # only positive amounts is "spend," not net cash flow.
     spend_30d = (
         session.query(func.sum(Transaction.amount))
-        .filter(Transaction.transaction_date >= thirty_days_ago, Transaction.amount > 0)
+        .filter(Transaction.transaction_date >= thirty_days_ago, Transaction.amount > 0, is_live())
         .scalar()
     )
 

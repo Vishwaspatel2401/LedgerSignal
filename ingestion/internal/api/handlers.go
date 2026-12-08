@@ -7,11 +7,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/plaid/plaid-go/v46/plaid"
 	"github.com/shopspring/decimal"
@@ -282,6 +284,12 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 	// All the real work now lives in SyncItemTransactions, shared with the
 	// worker pool — this handler is just the HTTP wrapper around it.
 	result, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, s.Producer, itemID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// GetAccessToken found no items row: the caller asked for an item
+		// that was never linked. That's the caller's mistake, not ours.
+		http.Error(w, "unknown item_id", http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -187,7 +187,7 @@ always land on the same partition and stay ordered.
 ```
 
 - `amount` is a two-decimal string, never a float. Positive means money out, following Plaid's convention.
-- `event_type` is the `/transactions/sync` list the change came from. Only `added` is published today; `modified` and `removed` arrive with the sync rewrite.
+- `event_type` is the `/transactions/sync` list the change came from: `added`, `modified` or `removed`. A removed transaction is soft-deleted (`removed_at`) and its event is not scored.
 - `pending_transaction_id` links a posted transaction to the pending one it replaces.
 
 The contract is `schemas/normalized_transaction_event.v2.json`. Go (`internal/events`) and
