@@ -7,23 +7,23 @@ package api
 //     called through the real plaid-go client (only the base URL changes);
 //   - a fresh Postgres schema built by the real migrations (the same files
 //     the service runs on startup), dropped when the test ends;
-//   - a shared Redpanda test topic, read back from where it ended when the
-//     test started, to check which events this test published.
+//   - the real outbox relay, publishing to a shared Redpanda test topic that
+//     is read back from where it ended when the test started, to check which
+//     events this test published.
 //
 // So SyncItemTransactions runs exactly as in production: real HTTP, real SQL,
-// real Kafka. Only Plaid is scripted.
+// real outbox, real Kafka. Only Plaid is scripted.
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -36,16 +36,16 @@ import (
 	"ledgersignal/ingestion/internal/crypto"
 	"ledgersignal/ingestion/internal/events"
 	kafkaproducer "ledgersignal/ingestion/internal/kafka"
+	"ledgersignal/ingestion/internal/outbox"
 	"ledgersignal/ingestion/internal/storage"
-	"ledgersignal/ingestion/migrations"
+	"ledgersignal/ingestion/internal/testdb"
 )
 
 const (
-	defaultTestDatabaseURL = "postgres://ledgersignal:devpassword@localhost:5433/ledgersignal?sslmode=disable"
-	testKafkaAddr          = "localhost:19092"
-	testItemID             = "item-it"
-	testAccessToken        = "access-sandbox-it"
-	testAccountID          = "acct-1"
+	testKafkaAddr   = "localhost:19092"
+	testItemID      = "item-it"
+	testAccessToken = "access-sandbox-it"
+	testAccountID   = "acct-1"
 	// One fixed topic for every run, like the producer tests use. A brand-new
 	// topic per test doesn't work: kafka-go's shared transport caches topic
 	// metadata for several seconds, so a writer created right after a new
@@ -148,6 +148,20 @@ type fakePlaid struct {
 	mu      sync.Mutex
 	script  map[string][]reply
 	cursors []string // every cursor requested, in order
+
+	// holdUntil makes requests wait until this many have arrived, so tests
+	// can force concurrent syncs to overlap. 0 means no waiting.
+	holdUntil int
+	released  chan struct{}
+}
+
+// overlap makes the next n requests wait for each other: none is answered
+// until all n have arrived.
+func (f *fakePlaid) overlap(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.holdUntil = n
+	f.released = make(chan struct{})
 }
 
 func (f *fakePlaid) on(cursor string, replies ...reply) {
@@ -182,6 +196,20 @@ func (f *fakePlaid) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	f.cursors = append(f.cursors, req.Cursor)
+	if f.holdUntil > 0 {
+		released := f.released
+		if len(f.cursors) == f.holdUntil {
+			f.holdUntil = 0
+			close(released)
+		}
+		f.mu.Unlock()
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			f.t.Errorf("fake Plaid: timed out waiting for overlapping requests")
+		}
+		f.mu.Lock()
+	}
 	queue := f.script[req.Cursor]
 	if len(queue) == 0 {
 		f.mu.Unlock()
@@ -210,6 +238,7 @@ type harness struct {
 	plaid    *fakePlaid
 	client   *plaid.APIClient
 	producer *kafkaproducer.Producer
+	relay    *outbox.Relay
 	topic    string
 	// Where the topic ended when this test started: published() only reads
 	// this test's events. Tests run one at a time, so nothing else writes
@@ -227,7 +256,7 @@ func newHarness(t *testing.T) *harness {
 	rand.Read(key)
 	t.Setenv("ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(key))
 
-	h.db = newTestSchema(t, ctx)
+	h.db = testdb.NewSchema(t, ctx)
 
 	h.plaid = &fakePlaid{t: t, script: map[string][]reply{}}
 	server := httptest.NewServer(h.plaid)
@@ -240,6 +269,7 @@ func newHarness(t *testing.T) *harness {
 	h.startOffset = lastOffset(t, h.topic)
 	h.producer = kafkaproducer.NewProducer(testKafkaAddr, h.topic)
 	t.Cleanup(func() { h.producer.Close() })
+	h.relay = h.newRelay(h.producer)
 
 	encrypted, err := crypto.Encrypt([]byte(testAccessToken))
 	if err != nil {
@@ -251,13 +281,50 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-// sync runs the real sync once and returns its error.
-func (h *harness) sync() (SyncResult, error) {
-	return h.syncWith(h.producer)
+// newRelay returns an outbox relay for this test's schema that publishes
+// through publisher, with its own lock key (see testdb.RandomLockID).
+func (h *harness) newRelay(publisher outbox.Publisher) *outbox.Relay {
+	return &outbox.Relay{DB: h.db, Publisher: publisher, LockID: testdb.RandomLockID()}
 }
 
-func (h *harness) syncWith(producer *kafkaproducer.Producer) (SyncResult, error) {
-	return SyncItemTransactions(h.ctx, h.client, h.db, producer, testItemID)
+// sync runs the real sync once, then lets the relay publish whatever it
+// queued, the way the service's background relay would.
+func (h *harness) sync() (SyncResult, error) {
+	result, err := h.syncOnly()
+	h.drain()
+	return result, err
+}
+
+// syncOnly runs the sync without publishing: events stay in the outbox.
+func (h *harness) syncOnly() (SyncResult, error) {
+	return SyncItemTransactions(h.ctx, h.client, h.db, testItemID)
+}
+
+// drain publishes every queued outbox row. Only Errorf, never Fatalf: tests
+// call it from goroutines. ErrBusy means another goroutine's drain holds the
+// lock, so wait for it and try again.
+func (h *harness) drain() {
+	for {
+		_, err := h.relay.Drain(h.ctx)
+		if errors.Is(err, outbox.ErrBusy) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			h.t.Errorf("drain outbox: %v", err)
+		}
+		return
+	}
+}
+
+// unpublished counts outbox rows the relay hasn't published yet.
+func (h *harness) unpublished() int {
+	h.t.Helper()
+	var n int
+	if err := h.db.QueryRow(h.ctx, "SELECT count(*) FROM outbox WHERE published_at IS NULL").Scan(&n); err != nil {
+		h.t.Fatalf("count outbox: %v", err)
+	}
+	return n
 }
 
 // mustSync runs the sync and fails the test if it errors.
@@ -360,65 +427,6 @@ func (h *harness) published() []string {
 
 // ---------------------------------------------------------------------------
 // Postgres and Kafka setup
-
-func randomSuffix() string {
-	b := make([]byte, 6)
-	rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-// newTestSchema creates an empty schema, applies the real migrations to it,
-// and returns a pool whose connections all use it. The schema is dropped
-// when the test ends, so the dev database's own data is never touched.
-func newTestSchema(t *testing.T, ctx context.Context) *pgxpool.Pool {
-	t.Helper()
-	baseURL := os.Getenv("DATABASE_URL")
-	if baseURL == "" {
-		baseURL = defaultTestDatabaseURL
-	}
-
-	admin, err := pgxpool.New(ctx, baseURL)
-	if err == nil {
-		err = admin.Ping(ctx)
-	}
-	if err != nil {
-		// Same rule as the Kafka tests: skip on a laptop without Docker,
-		// fail in CI, where a skipped test would look green.
-		if os.Getenv("CI") != "" {
-			t.Fatalf("Postgres not reachable in CI: %v", err)
-		}
-		t.Skipf("skipping: Postgres not reachable (%v); start it with `docker compose up -d postgres`", err)
-	}
-
-	schema := "synctest_" + randomSuffix()
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("create schema: %v", err)
-	}
-	t.Cleanup(func() {
-		admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-		admin.Close()
-	})
-
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		t.Fatalf("parse database URL: %v", err)
-	}
-	q := u.Query()
-	q.Set("search_path", schema) // both pgx and migrate's driver pass this to Postgres
-	u.RawQuery = q.Encode()
-	schemaURL := u.String()
-
-	if err := migrations.Up(schemaURL); err != nil {
-		t.Fatalf("apply migrations to %s: %v", schema, err)
-	}
-
-	pool, err := pgxpool.New(ctx, schemaURL)
-	if err != nil {
-		t.Fatalf("open pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
 
 // ensureTestTopic checks Redpanda is reachable and creates the shared test
 // topic if it doesn't exist yet.

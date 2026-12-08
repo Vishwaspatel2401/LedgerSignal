@@ -34,15 +34,19 @@ func NewProducer(brokerAddr, topic string) *Producer {
 			Addr:     kafkago.TCP(brokerAddr),
 			Topic:    topic,
 			Balancer: &kafkago.Hash{},
-			// kafka-go's default BatchTimeout is 1 second — fine when many
-			// messages arrive concurrently and share a batch, but Publish is
-			// called once per transaction from a sequential loop
-			// (SyncItemTransactions), so every single call would otherwise
-			// block for up to a full second waiting for its own solo batch
-			// to flush. Syncing a Sandbox item with a few hundred
-			// transactions turned "a few seconds" into several minutes
-			// before this was set.
+			// kafka-go's default BatchTimeout is 1 second: a write that
+			// doesn't fill a batch waits that long before it's sent. When
+			// the sync published one event at a time, a few hundred
+			// transactions took several minutes. The outbox relay now sends
+			// up to 100 at once, but a small batch (one new transaction)
+			// would still wait the full second without this.
 			BatchTimeout: 10 * time.Millisecond,
+			// Wait until the broker has written the message before Publish
+			// returns. kafka-go's default is RequireNone (fire-and-forget):
+			// WriteMessages "succeeds" without knowing whether the broker
+			// kept anything. The outbox relay marks rows published as soon
+			// as this returns nil, so nil has to mean "Kafka has it".
+			RequiredAcks: kafkago.RequireAll,
 		},
 	}
 }
@@ -61,6 +65,29 @@ func (p *Producer) Publish(ctx context.Context, event events.NormalizedTransacti
 		Key:   []byte(event.AccountID),
 		Value: value,
 	})
+}
+
+// Record is one already-encoded Kafka message: the outbox stores events
+// encoded, so the relay publishes them as bytes.
+type Record struct {
+	Key   []byte
+	Value []byte
+}
+
+// PublishRecords sends records in one call, in the order given. Records with
+// the same key go to the same partition and keep that order. It returns nil
+// only once the broker has acknowledged every record; on an error some
+// records may already have been written, so callers must be fine with
+// sending them again (at-least-once).
+func (p *Producer) PublishRecords(ctx context.Context, records []Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	msgs := make([]kafkago.Message, len(records))
+	for i, r := range records {
+		msgs[i] = kafkago.Message{Key: r.Key, Value: r.Value}
+	}
+	return p.writer.WriteMessages(ctx, msgs...)
 }
 
 // TopicPartitions is how many partitions the event topic is created with.

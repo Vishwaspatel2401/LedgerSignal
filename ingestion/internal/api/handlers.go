@@ -21,7 +21,6 @@ import (
 	"ledgersignal/ingestion/internal/audit"
 	"ledgersignal/ingestion/internal/crypto"
 	"ledgersignal/ingestion/internal/events"
-	kafkaproducer "ledgersignal/ingestion/internal/kafka"
 	"ledgersignal/ingestion/internal/plaidclient"
 	"ledgersignal/ingestion/internal/storage"
 	"ledgersignal/ingestion/internal/webhookverify"
@@ -32,21 +31,22 @@ import (
 // Instead of global variables that any function could reach into from anywhere,
 // each handler gets these through this one struct — this is "dependency injection."
 type Server struct {
-	Plaid    *plaid.APIClient        // the configured Plaid client
-	DB       *pgxpool.Pool           // the Postgres connection pool
-	Pool     *worker.Pool            // the background worker pool — fed by HandleWebhook
-	Producer *kafkaproducer.Producer // publishes normalized transaction events to Kafka
-	Audit    *audit.Logger           // persistent log of security-relevant events
+	Plaid *plaid.APIClient // the configured Plaid client
+	DB    *pgxpool.Pool    // the Postgres connection pool
+	Pool  *worker.Pool     // the background worker pool — fed by HandleWebhook
+	Audit *audit.Logger    // persistent log of security-relevant events
+	// No Kafka producer: handlers never publish. A sync writes its events to
+	// the outbox table, and the outbox relay publishes them (decision 45).
 }
 
 // NewServer is a "constructor" — a function whose only job is building a Server
 // with its dependencies already filled in, so callers never build one by hand.
-func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, pool *worker.Pool, producer *kafkaproducer.Producer, auditLogger *audit.Logger) *Server {
+func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, pool *worker.Pool, auditLogger *audit.Logger) *Server {
 	// &Server{...} creates a Server struct and immediately takes its address (&),
 	// returning a pointer. We return a pointer so every handler method below shares
 	// the exact same Server instance (and therefore the same DB pool/Plaid client),
 	// rather than each accidentally getting its own separate copy.
-	return &Server{Plaid: plaidClient, DB: db, Pool: pool, Producer: producer, Audit: auditLogger}
+	return &Server{Plaid: plaidClient, DB: db, Pool: pool, Audit: auditLogger}
 }
 
 // fetchWebhookVerificationKey adapts plaidclient.GetWebhookVerificationKey
@@ -57,13 +57,13 @@ func (s *Server) fetchWebhookVerificationKey(ctx context.Context, keyID string) 
 	return plaidclient.GetWebhookVerificationKey(ctx, s.Plaid, keyID)
 }
 
-// publishTransactionEvent builds a NormalizedTransactionEvent from one raw
-// Plaid transaction and publishes it. Kept separate from SyncItemTransactions
-// just to keep that function's main loop readable.
-func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Producer, txn plaid.Transaction, eventType string) error {
+// buildTransactionEvent turns one raw Plaid transaction into the
+// NormalizedTransactionEvent the rest of the system consumes. It only builds
+// the event: the sync stores it in the outbox, and the relay publishes it.
+func buildTransactionEvent(txn plaid.Transaction, eventType string) (events.NormalizedTransactionEvent, error) {
 	rawPayload, err := json.Marshal(txn)
 	if err != nil {
-		return err
+		return events.NormalizedTransactionEvent{}, err
 	}
 
 	// The event's timestamp is the transaction's own date, not "when this
@@ -71,7 +71,7 @@ func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Produc
 	// actually happened, not when Go happened to process it.
 	transactionDate, err := time.Parse("2006-01-02", txn.GetDate())
 	if err != nil {
-		return err
+		return events.NormalizedTransactionEvent{}, err
 	}
 
 	// Plaid's Go SDK gives us a float64. Convert it to an exact two-decimal
@@ -88,7 +88,7 @@ func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Produc
 		pendingID = &id
 	}
 
-	event := events.NormalizedTransactionEvent{
+	return events.NormalizedTransactionEvent{
 		SchemaVersion:        2,
 		EventType:            eventType,
 		AccountID:            txn.GetAccountId(),
@@ -99,9 +99,7 @@ func publishTransactionEvent(ctx context.Context, producer *kafkaproducer.Produc
 		PendingTransactionID: pendingID,
 		Timestamp:            transactionDate,
 		RawPayload:           rawPayload,
-	}
-
-	return producer.Publish(ctx, event)
+	}, nil
 }
 
 // (s *Server) before the function name makes this a "method" — a function attached
@@ -283,7 +281,7 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 
 	// All the real work now lives in SyncItemTransactions, shared with the
 	// worker pool — this handler is just the HTTP wrapper around it.
-	result, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, s.Producer, itemID)
+	result, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, itemID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// GetAccessToken found no items row: the caller asked for an item
 		// that was never linked. That's the caller's mistake, not ours.

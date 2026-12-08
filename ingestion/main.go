@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"log"      // simple logging to the terminal
 	"net/http" // Go's standard library HTTP server
@@ -18,6 +19,7 @@ import (
 	"ledgersignal/ingestion/internal/api"
 	"ledgersignal/ingestion/internal/audit"
 	kafkaproducer "ledgersignal/ingestion/internal/kafka"
+	"ledgersignal/ingestion/internal/outbox"
 	"ledgersignal/ingestion/internal/plaidclient"
 	"ledgersignal/ingestion/internal/ratelimit"
 	"ledgersignal/ingestion/internal/storage"
@@ -86,21 +88,28 @@ func main() {
 	producer := kafkaproducer.NewProducer(os.Getenv("KAFKA_BROKERS"), os.Getenv("KAFKA_TOPIC"))
 	defer producer.Close()
 
+	// The outbox relay is the only code that publishes to Kafka. Syncs write
+	// their events to the outbox table in the same database transaction as
+	// the changes; the relay publishes them in order and marks them done. If
+	// Kafka is down, syncs keep working and the events wait in the outbox.
+	relay := &outbox.Relay{DB: db, Publisher: producer}
+	go relay.Run(context.Background())
+
 	// Persistent, queryable log of security-relevant events — same pool as
 	// everything else, no separate connection needed.
 	auditLogger := audit.NewLogger(db)
 
 	// Build the background worker pool. The handler function passed in is a
-	// closure — an inline function that "closes over" (captures) plaidClient,
-	// db, and producer from this surrounding scope, so every worker can call
+	// closure — an inline function that "closes over" (captures) plaidClient
+	// and db from this surrounding scope, so every worker can call
 	// the real sync logic without needing a Server instance at all.
 	pool := worker.NewPool(syncWorkerCount, syncQueueSize, syncMaxAttempts, syncBaseDelay, func(ctx context.Context, job worker.Job) error {
-		_, err := api.SyncItemTransactions(ctx, plaidClient, db, producer, job.ItemID)
+		_, err := api.SyncItemTransactions(ctx, plaidClient, db, job.ItemID)
 		return err
 	})
 
 	// Bundle every dependency into one Server, which every handler method will use.
-	srv := api.NewServer(plaidClient, db, pool, producer, auditLogger)
+	srv := api.NewServer(plaidClient, db, pool, auditLogger)
 
 	// Create a new chi router — this is what matches an incoming request's
 	// method + path to the correct handler function.
@@ -131,10 +140,13 @@ func main() {
 	r.Post("/dev/set-webhook", srv.HandleSetWebhook)
 	r.Post("/dev/fire-webhook", srv.HandleFireWebhook)
 
-	log.Println("listening on :8080")
-	// http.ListenAndServe starts the actual web server on port 8080, using our
-	// router `r` to handle every request. This call blocks forever (the program
-	// just sits here serving requests) unless something goes wrong, in which case
+	// PORT is optional (default 8080), so a second copy can run next to the
+	// usual one, e.g. for a failure drill.
+	addr := ":" + cmp.Or(os.Getenv("PORT"), "8080")
+	log.Println("listening on " + addr)
+	// http.ListenAndServe starts the actual web server, using our router `r`
+	// to handle every request. This call blocks forever (the program just
+	// sits here serving requests) unless something goes wrong, in which case
 	// log.Fatal prints the error and exits.
-	log.Fatal(http.ListenAndServe(":8080", r))
+	log.Fatal(http.ListenAndServe(addr, r))
 }
