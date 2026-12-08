@@ -10,7 +10,6 @@ import (
 	"github.com/plaid/plaid-go/v46/plaid"
 
 	"ledgersignal/ingestion/internal/events"
-	kafkaproducer "ledgersignal/ingestion/internal/kafka"
 	"ledgersignal/ingestion/internal/plaidclient"
 	"ledgersignal/ingestion/internal/storage"
 )
@@ -42,18 +41,19 @@ type syncChanges struct {
 type pageFetcher func(ctx context.Context, cursor string) (plaidclient.SyncPage, error)
 
 // SyncItemTransactions brings one item's stored transactions in line with
-// Plaid. The order of the steps is what makes it safe to fail at any point:
+// Plaid:
 //
 //  1. Fetch every page of changes since the saved cursor.
-//  2. Apply them all in one database transaction.
-//  3. Publish one Kafka event per change.
-//  4. Save the new cursor, last.
+//  2. In one database transaction: apply the changes, queue one outbox event
+//     per change, and save the new cursor.
 //
-// If anything fails before step 4, the cursor hasn't moved, so the worker
-// pool's retry fetches the same changes again. Re-applying them is harmless
-// (upserts, and removal keeps its first timestamp) and consumers are
-// idempotent, so the worst case is a duplicate event, never a lost change.
-func SyncItemTransactions(ctx context.Context, plaidClient *plaid.APIClient, db *pgxpool.Pool, producer *kafkaproducer.Producer, itemID string) (SyncResult, error) {
+// It never talks to Kafka. The outbox relay publishes the queued events
+// separately (internal/outbox), so a Kafka outage can't fail a sync, and the
+// cursor, the rows and the events always commit together or not at all.
+//
+// If anything fails before the commit, nothing was written and the cursor
+// hasn't moved, so the worker pool's retry fetches the same changes again.
+func SyncItemTransactions(ctx context.Context, plaidClient *plaid.APIClient, db *pgxpool.Pool, itemID string) (SyncResult, error) {
 	accessToken, err := storage.GetAccessToken(ctx, db, itemID)
 	if err != nil {
 		return SyncResult{}, err
@@ -71,28 +71,7 @@ func SyncItemTransactions(ctx context.Context, plaidClient *plaid.APIClient, db 
 		return SyncResult{}, err
 	}
 
-	removed, err := applyChanges(ctx, db, itemID, changes)
-	if err != nil {
-		return SyncResult{}, err
-	}
-
-	for _, txn := range changes.Added {
-		if err := publishTransactionEvent(ctx, producer, txn, events.EventTypeAdded); err != nil {
-			return SyncResult{}, err
-		}
-	}
-	for _, txn := range changes.Modified {
-		if err := publishTransactionEvent(ctx, producer, txn, events.EventTypeModified); err != nil {
-			return SyncResult{}, err
-		}
-	}
-	for _, txn := range removed {
-		if err := publishTransactionEvent(ctx, producer, txn, events.EventTypeRemoved); err != nil {
-			return SyncResult{}, err
-		}
-	}
-
-	if err := storage.SaveSyncCursor(ctx, db, itemID, changes.NextCursor); err != nil {
+	if err := applyChanges(ctx, db, itemID, changes); err != nil {
 		return SyncResult{}, err
 	}
 
@@ -138,52 +117,74 @@ func fetchPages(ctx context.Context, fetch pageFetcher, cursor string) (syncChan
 	}
 }
 
-// applyChanges writes every change in one database transaction, so readers
-// never see half a sync. That matters for pending -> posted: the posted
-// transaction is added and the pending one removed in the same commit, so
-// there's no moment where both count towards a total.
-//
-// It returns the stored versions of the removed transactions we knew about,
-// so the caller can publish a removal event for each one.
-func applyChanges(ctx context.Context, db *pgxpool.Pool, itemID string, changes syncChanges) ([]plaid.Transaction, error) {
+// applyChanges writes every change, its outbox event, and the new cursor in
+// one database transaction, so readers never see half a sync. That matters
+// for pending -> posted: the posted transaction is added and the pending one
+// removed in the same commit, so there's no moment where both count towards
+// a total. And because the outbox rows and the cursor are in the same commit,
+// the cursor can only move forward once every event is safely queued.
+func applyChanges(ctx context.Context, db *pgxpool.Pool, itemID string, changes syncChanges) error {
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Rollback does nothing once Commit has succeeded, so it's safe to defer.
 	defer tx.Rollback(ctx)
 
 	// Added, then modified, then removed: a transaction that was added and
-	// then removed within the same sync must end up removed.
+	// then removed within the same sync must end up removed. The outbox rows
+	// are queued in the same order, so the relay publishes them in it too.
 	for _, txn := range changes.Added {
 		if err := storage.SaveTransaction(ctx, tx, itemID, txn); err != nil {
-			return nil, err
+			return err
+		}
+		if err := queueEvent(ctx, tx, txn, events.EventTypeAdded); err != nil {
+			return err
 		}
 	}
 	for _, txn := range changes.Modified {
 		if err := storage.SaveTransaction(ctx, tx, itemID, txn); err != nil {
-			return nil, err
+			return err
+		}
+		if err := queueEvent(ctx, tx, txn, events.EventTypeModified); err != nil {
+			return err
 		}
 	}
-
-	var removed []plaid.Transaction
 	for _, r := range changes.Removed {
 		rawPayload, found, err := storage.MarkTransactionRemoved(ctx, tx, r.GetTransactionId())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !found {
 			continue // never stored, so there's nothing to remove or announce
 		}
+		// The removal event describes the transaction as we stored it:
+		// Plaid's `removed` entry carries only the ID.
 		var txn plaid.Transaction
 		if err := json.Unmarshal(rawPayload, &txn); err != nil {
-			return nil, fmt.Errorf("decode stored transaction %s: %w", r.GetTransactionId(), err)
+			return fmt.Errorf("decode stored transaction %s: %w", r.GetTransactionId(), err)
 		}
-		removed = append(removed, txn)
+		if err := queueEvent(ctx, tx, txn, events.EventTypeRemoved); err != nil {
+			return err
+		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+	if err := storage.SaveSyncCursor(ctx, tx, itemID, changes.NextCursor); err != nil {
+		return err
 	}
-	return removed, nil
+	return tx.Commit(ctx)
+}
+
+// queueEvent builds the event for one change and adds it to the outbox,
+// keyed by account so the relay keeps each account's events in order.
+func queueEvent(ctx context.Context, db storage.DBPool, txn plaid.Transaction, eventType string) error {
+	event, err := buildTransactionEvent(txn, eventType)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	return storage.InsertOutboxEvent(ctx, db, event.AccountID, payload)
 }

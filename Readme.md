@@ -18,8 +18,9 @@ Plaid Sandbox
 ┌──────────────────────────────────┐
 │ ingestion (Go, :8080)            │
 │  chi router → worker pool        │
-│  sync → one DB transaction       │
-│  → publish events → save cursor  │
+│  sync → one DB transaction:      │
+│   rows + outbox events + cursor  │
+│  outbox relay → publish in order │
 └──────────┬───────────────────────┘
            │ NormalizedTransactionEvent v2, keyed by account_id
            ▼
@@ -47,6 +48,12 @@ The two services never call each other. Kafka is the only channel between them, 
 latency-sensitive ingestion path never blocks on the LLM-dependent enrichment path. If the
 Python service is down, events queue on the topic and webhook handling is unaffected.
 
+Go never writes to Postgres and Kafka in the same step. A sync stores its changes, one `outbox`
+row per event, and the new cursor in a single database transaction. A background relay then
+publishes the outbox to Kafka in order and marks each row published. So a change is stored if
+and only if its event will be sent, and if Kafka is down, syncs still succeed while events wait
+in the outbox.
+
 Postgres is shared, with per-service table ownership. Go writes `items` and `transactions`;
 Python writes `risk_signals` and reads the rest. Both write `audit_log`.
 
@@ -59,6 +66,7 @@ ingestion/            Go service
   internal/plaidclient  Plaid SDK wrapper
   internal/storage    pgx queries
   internal/kafka      producer
+  internal/outbox     relay: outbox table → Kafka, in order
   internal/worker     goroutine pool with retry/backoff
   internal/crypto     AES-GCM token encryption
   internal/webhookverify  Plaid JWT signature verification
@@ -163,7 +171,7 @@ curl -XPOST "localhost:8080/dev/sync-transactions?item_id=<id from above>"
 | POST | `/webhooks/plaid` | Plaid webhook receiver, signature verified and rate limited |
 | POST | `/dev/sandbox-link` | Link the built-in `user_good` Sandbox item |
 | POST | `/dev/sandbox-link/custom` | Link a Sandbox item seeded with caller-supplied transactions |
-| POST | `/dev/sync-transactions` | Pull, normalize, store, and publish an item's transactions |
+| POST | `/dev/sync-transactions` | Pull, normalize and store an item's transactions, and queue their events |
 | POST | `/dev/set-webhook` | Point an item's webhook at a local tunnel |
 | POST | `/dev/fire-webhook` | Trigger a Sandbox webhook delivery |
 
@@ -250,6 +258,7 @@ it started, so a message that fails again doesn't loop. The reasoning is in
 | `transactions` | Go | Unique `plaid_transaction_id`, `raw_payload JSONB` preserved |
 | `risk_signals` | Python | Unique `plaid_transaction_id`, `reasons JSONB`, `risk_summary`, `income_classification` |
 | `audit_log` | both | `event_type`, optional `item_id`, `detail JSONB` |
+| `outbox` | Go | Events waiting for the relay: `event_key`, `payload JSONB`, `published_at` (NULL until sent); published rows pruned after 7 days |
 
 Uniqueness on `plaid_transaction_id` in both `transactions` and `risk_signals` is what makes
 the pipeline idempotent. Duplicate webhook deliveries and Kafka replays both upsert instead
@@ -325,13 +334,16 @@ cd ingestion && go test ./...
 ```
 
 Covers AES-GCM round-trip and tamper detection, worker retry and backoff, webhook signature
-accept and reject, storage, the Plaid client, and the Kafka producer.
+accept and reject, storage, the Plaid client, the Kafka producer, and the outbox relay: order
+kept across batches, a failed publish marks nothing, an unconfirmed publish is sent again,
+rows queued mid-publish aren't marked, a second relay waits for the lock, and pruning never
+touches unpublished rows.
 
 It also runs **sync integration tests** (`internal/api/sync_integration_test.go`): the
 `/transactions/sync` edge cases Plaid's docs warn about, end to end. The real Plaid client calls
 a scripted fake Plaid server, and the real sync writes to a fresh Postgres schema built by the
-real migrations and publishes to Redpanda. Each scenario checks the stored rows, the cursor and
-the published events:
+real migrations, and the real outbox relay publishes to Redpanda. Each scenario checks the stored
+rows, the cursor and the published events:
 
 | Scenario | Checks |
 | --- | --- |
@@ -342,7 +354,8 @@ the published events:
 | Hold amount differs from posted | Posted amount wins |
 | Mutation during pagination | Restarts from the original cursor, ends on fresh data |
 | Plaid fails on page 3 of 3 | Nothing stored, retry completes with no gaps or duplicates |
-| Kafka fails after the DB commit | Cursor not saved, retry recovers every event |
+| Kafka down | Sync still succeeds and saves its cursor; events wait in the outbox and are all published, in order, once Kafka is back |
+| Failure halfway through applying | Nothing committed: no rows, no cursor, no events |
 | Duplicate webhook, run concurrently | Same final state |
 | Empty sync | Nothing changes, cursor advances |
 | Modified twice in one sync | Last version wins |
@@ -392,6 +405,7 @@ in CI they fail instead.
 | Security hardening and audit logging | Done |
 | Transactions sync: cursor, pagination, modified and removed | Done |
 | Dead-letter topic, retries, replay | Done |
+| Transactional outbox for Go → Kafka | Done |
 | CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
 | React dashboard | In progress |
 | Oracle Cloud deployment | Not started |

@@ -175,8 +175,9 @@ func GetSyncCursor(ctx context.Context, pool DBPool, itemID string) (string, err
 	return cursor, err
 }
 
-// SaveSyncCursor records where the next sync should start. Call it only after
-// every change from that sync has been stored and published.
+// SaveSyncCursor records where the next sync should start. Call it in the
+// same database transaction that stores that sync's changes and their outbox
+// rows, so the cursor can never move past a change that wasn't saved.
 func SaveSyncCursor(ctx context.Context, pool DBPool, itemID, cursor string) error {
 	_, err := pool.Exec(ctx,
 		"UPDATE items SET sync_cursor = $2 WHERE item_id = $1",
@@ -205,4 +206,15 @@ func MarkTransactionRemoved(ctx context.Context, pool DBPool, plaidTransactionID
 		return nil, false, err
 	}
 	return rawPayload, true, nil
+}
+
+// InsertOutboxEvent queues one event for the outbox relay to publish. Call it
+// inside the same database transaction as the change it describes: if that
+// transaction rolls back, the event disappears with it.
+func InsertOutboxEvent(ctx context.Context, pool DBPool, key string, payload []byte) error {
+	_, err := pool.Exec(ctx,
+		"INSERT INTO outbox (event_key, payload) VALUES ($1, $2)",
+		key, payload,
+	)
+	return err
 }

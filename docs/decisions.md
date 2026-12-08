@@ -38,7 +38,7 @@ group them by area, so they aren't always in numeric order.
 | 18 | `schema_version` inside every message | Event contract |
 | 19 | `pending_transaction_id` is `null` when absent, not `""` | Event contract |
 | 20 | The event timestamp is the transaction's date | Event contract |
-| 21 | Publish to Kafka after the database write, without an outbox (for now) | Reliability |
+| 21 | Publish to Kafka after the database write, without an outbox (replaced by 45) | Reliability |
 | 22 | CI runs integration tests against a real Redpanda | CI |
 | 23 | `main` is protected: pull requests, green checks, squash merge | CI |
 | 24 | Pin infrastructure image versions | Infrastructure |
@@ -62,6 +62,10 @@ group them by area, so they aren't always in numeric order.
 | 42 | Topic auto-creation is off; services create their own topics | Kafka |
 | 43 | Sync edge cases are tested end to end in Go, not with a separate conformance tool | Testing |
 | 44 | Confirm the sync against real Plaid by recording Sandbox responses and replaying them in CI | Testing |
+| 45 | Transactional outbox: the sync queues events in Postgres, a relay publishes them | Reliability |
+| 46 | One relay publishes at a time, in outbox order, under an advisory lock | Reliability |
+| 47 | Kafka writes wait for the broker's acknowledgement | Kafka |
+| 48 | Published outbox rows are kept 7 days; unpublished rows are never deleted | Reliability |
 
 ---
 
@@ -389,7 +393,7 @@ within a single day means nothing.
 
 **Revisit when:** using Plaid's `datetime` field where the bank provides one.
 
-### 21. Publish to Kafka after the database write, without an outbox (for now)
+### 21. Publish to Kafka after the database write, without an outbox (replaced by 45)
 
 **Decision:** Go commits the transaction to Postgres, then publishes the event. If publishing fails,
 the worker retries the whole sync.
@@ -408,6 +412,8 @@ The cursor is saved only *after* every event is published, so a crash between th
 publish leaves the old cursor in place. The retry fetches the same changes again and republishes
 them. The cost is an extra Plaid call and possible duplicate events, never a lost one. The outbox
 is still the cleaner fix, because it doesn't depend on Plaid returning the same changes twice.
+
+**Update, Phase 2.3:** replaced by the transactional outbox. See decision 45.
 
 ---
 
@@ -517,6 +523,11 @@ once becomes a problem.
 
 **Revisit when:** first syncs get big enough for memory to matter (then apply and publish page by
 page, still saving the cursor only at the end), or when the outbox arrives (decision 21).
+
+**Update, Phase 2.3:** the outbox has arrived (decision 45). Steps 2–4 are now one database
+transaction: apply the changes, queue one outbox row per event, save the cursor. The sync no longer
+publishes at all. The second and third trade-offs above are gone: the cursor is saved with the
+changes, and a Kafka failure no longer fails the sync or makes it re-fetch from Plaid.
 
 ### 29. Removal events are built from the stored copy of the transaction
 
@@ -849,4 +860,86 @@ The pending ID is in `removed`, and the posted transaction is in `added` with
 
 **Revisit when:** Production or Development access is available. Then record a real bank's
 history through the same tool.
+
+---
+
+## Transactional outbox (Phase 2.3)
+
+### 45. Transactional outbox: the sync queues events in Postgres, a relay publishes them
+
+**Decision:** the sync no longer talks to Kafka. In one Postgres transaction it:
+1. applies the changes;
+2. inserts one row per event into an `outbox` table (`id`, `event_key`, `payload` JSONB, `created_at`, `published_at`);
+3. saves the new cursor.
+
+A relay (`internal/outbox`) runs in the background of the Go service. It publishes unpublished rows
+to Kafka in `id` order, then sets `published_at`.
+
+**Why:**
+- It closes the dual-write gap from decision 21. Before, a crash between the database commit and the publish relied on the cursor and Plaid sending the same changes again. Now a change is saved if and only if its event is queued, because both are in one commit.
+- Kafka being down no longer fails a sync. Syncs keep working; events wait in the outbox and go out when Kafka is back. Before, every sync during an outage failed, retried, and re-fetched from Plaid.
+- The cursor is saved in the same transaction as the changes, which is the natural place for it.
+- Tested end to end: with Redpanda stopped, a real Sandbox sync returned 200, saved its cursor and queued 18 events. The relay backed off (500ms up to 16s). Redpanda was restarted, and the relay published all 18 within 6 seconds, each account's events in order, all valid against the v2 contract.
+
+**Trade-off:**
+- Events are delayed by up to one poll interval (500ms) when the outbox is idle.
+- Still at-least-once. If the relay publishes and then crashes before marking the rows, they go out again. Consumers are already idempotent (decision 34), so that's fine.
+- The payload is stored as JSONB, so Postgres re-orders the keys. The published bytes aren't identical to what Go first encoded, but they are the same JSON, and the drill checked them against both the schema and the Python model. JSONB lets you query the outbox while debugging (`payload->>'plaid_transaction_id'`).
+- Two concurrent syncs of the same item can still both queue the same events. That isn't new (decision 43's scenario 8), and consumers handle duplicates.
+- Polling, not Postgres `LISTEN/NOTIFY` or change data capture (Debezium). Polling is simple and enough at this volume.
+
+**Revisit when:** event volume makes 500ms polling either too slow or too heavy. Then add
+`LISTEN/NOTIFY` to wake the relay, or move to change data capture from the Postgres write-ahead log.
+
+### 46. One relay publishes at a time, in outbox order, under an advisory lock
+
+**Decision:** each batch runs in one database transaction that first takes
+`pg_try_advisory_xact_lock`. If another relay holds the lock, this one returns `ErrBusy` and tries
+again later. A batch is the oldest 100 unpublished rows. They are published in one call and marked
+published by their ids only.
+
+**Why:**
+- Order matters. A transaction's `added` must reach Kafka before its `removed`. One relay at a time, reading in `id` order, keeps that even with several copies of the service running.
+- `SELECT ... FOR UPDATE SKIP LOCKED` is the usual way to let several workers share a queue. Here it would let two relays publish one account's events out of order, so it's the wrong tool.
+- A transaction-scoped lock is released by commit or rollback, so a crashed relay can't leave it held.
+- Marking by id, not "everything unpublished", means rows a sync commits while a batch is in flight aren't marked published without being sent. There's a test for exactly that.
+
+**Trade-off:** publishing doesn't scale past one relay. At about 100 events per batch that's far
+more than this project needs. Advisory locks are per database, not per schema, so tests give each
+relay its own random lock id.
+
+**Revisit when:** one relay can't keep up. Then shard by key: one lock per group of accounts,
+which keeps per-account order.
+
+### 47. Kafka writes wait for the broker's acknowledgement
+
+**Decision:** the producer sets `RequiredAcks: RequireAll`.
+
+**Why:** kafka-go's default is `RequireNone`: fire-and-forget, so `WriteMessages` returns nil
+without knowing whether the broker kept anything. The relay marks rows published as soon as the
+publish returns nil, so nil has to mean "Kafka has it". I found this while building the outbox (see
+`bugs.md`). It was also true before: a "successful" publish never guaranteed anything.
+
+**Trade-off:** each publish waits for a round trip to the broker. The relay sends 100 events per
+call, so this costs little.
+
+**Revisit when:** there's more than one broker. Then also set the topic's `min.insync.replicas`, so
+"all" means more than one copy.
+
+### 48. Published outbox rows are kept 7 days; unpublished rows are never deleted
+
+**Decision:** about once an hour, the relay deletes rows whose `published_at` is more than 7 days
+old. Rows that were never published are never deleted, however old they are.
+
+**Why:**
+- Without pruning, the table grows forever.
+- Keeping published rows for a week answers "was this event sent, and when?" while debugging.
+- Deleting unpublished rows would lose events, which is the one thing the outbox exists to prevent.
+- A partial index on unpublished rows keeps the relay's query fast however many published rows are waiting to be pruned.
+
+**Trade-off:** a long Kafka outage grows the outbox without limit. That's the right failure: the
+table grows, nothing is lost.
+
+**Revisit when:** there's monitoring. The outbox's backlog (count and age of the oldest unpublished
+row) is the metric to alert on.
 

@@ -8,7 +8,7 @@ package api
 // Each test checks the three things a correct sync must get right:
 //   - the stored rows (and the "live total" a spend query would see),
 //   - the saved cursor,
-//   - the events published to Kafka.
+//   - the events published to Kafka (by the outbox relay, after the sync).
 
 import (
 	"reflect"
@@ -163,32 +163,61 @@ func TestSyncIT_FailureMidPaginationResumesWithoutGapsOrDuplicates(t *testing.T)
 	expectEqual(t, "events", h.published(), []string{"added:t1:1.00", "added:t2:2.00", "added:t3:3.00"})
 }
 
-// 7b. Kafka fails after the database commit (the dual-write gap): rows are
-// saved but the cursor isn't, so the retry re-applies the same changes
-// (harmless upserts) and publishes them. Nothing is lost.
-func TestSyncIT_PublishFailureAfterCommitIsRecoveredByRetry(t *testing.T) {
+// 7b. Kafka is down. Before the outbox this was the dual-write gap: rows
+// committed, publish failed, and the sync had to be retried. Now the sync
+// doesn't touch Kafka, so it succeeds and saves its cursor; the events wait
+// in the outbox while the relay's publishes fail, and once Kafka is back the
+// relay publishes all of them, in order. No retry of the sync is needed.
+func TestSyncIT_KafkaDownEventsWaitInOutbox(t *testing.T) {
 	h := newHarness(t)
-	h.plaid.on("", page{Added: []tx{{ID: "t1", Amount: 1}, {ID: "t2", Amount: 2}}, Next: "c1"}.reply())
+	h.plaid.on("", page{Added: []tx{{ID: "t1", Amount: 1}, {ID: "t2", Amount: 2}}, Removed: []string{"t1"}, Next: "c1"}.reply())
 
-	broken := newClosedProducer(h)
-	if _, err := h.syncWith(broken); err == nil {
-		t.Fatal("expected the sync to fail when Kafka is unavailable")
+	if _, err := h.syncOnly(); err != nil {
+		t.Fatalf("sync should not depend on Kafka: %v", err)
 	}
-	expectEqual(t, "rows after failure (already committed)", h.stored(),
-		map[string]storedTxn{"t1": live("1.00"), "t2": live("2.00")})
-	expectEqual(t, "cursor after failure", h.cursor(), "")
-
-	h.mustSync()
-
-	expectEqual(t, "rows", h.stored(), map[string]storedTxn{"t1": live("1.00"), "t2": live("2.00")})
+	expectEqual(t, "rows", h.stored(), map[string]storedTxn{
+		"t1": {Amount: "1.00", Removed: true}, "t2": live("2.00"),
+	})
 	expectEqual(t, "cursor", h.cursor(), "c1")
-	expectEqual(t, "events", h.published(), []string{"added:t1:1.00", "added:t2:2.00"})
+	expectEqual(t, "queued events", h.unpublished(), 3)
+
+	down := h.newRelay(newClosedProducer(h))
+	if _, err := down.PublishBatch(h.ctx); err == nil {
+		t.Fatal("expected publishing to fail while Kafka is down")
+	}
+	expectEqual(t, "queued events after failed publish", h.unpublished(), 3)
+	expectEqual(t, "events while Kafka is down", h.published(), []string(nil))
+
+	h.drain() // Kafka is back
+	expectEqual(t, "queued events after recovery", h.unpublished(), 0)
+	expectEqual(t, "events", h.published(), []string{"added:t1:1.00", "added:t2:2.00", "removed:t1:1.00"})
+	expectEqual(t, "Plaid calls", h.plaid.requested(), []string{""}) // the sync ran once
+}
+
+// 7c. A failure halfway through applying the changes (here, a transaction
+// with an unparseable date) commits nothing: no rows, no cursor, and no
+// events, not even for the changes before the bad one. That's the outbox
+// guarantee: an event exists only if its change was committed.
+func TestSyncIT_FailureMidApplyQueuesNoEvents(t *testing.T) {
+	h := newHarness(t)
+	h.plaid.on("", page{Added: []tx{{ID: "t1", Amount: 1}, {ID: "t2", Amount: 2, Date: "2026-13-45"}}, Next: "c1"}.reply())
+
+	if _, err := h.sync(); err == nil {
+		t.Fatal("expected the sync to fail on the bad date")
+	}
+	expectEqual(t, "rows", h.stored(), map[string]storedTxn{})
+	expectEqual(t, "cursor", h.cursor(), "")
+	expectEqual(t, "queued events", h.unpublished(), 0)
+	expectEqual(t, "events", h.published(), []string(nil))
 }
 
 // 8. Duplicate webhook delivery, processed concurrently: both jobs sync from
 // the same cursor at the same time. The stored state must still be exactly
-// right. Each job publishes its own copy of the events (at-least-once), which
-// is fine because the consumer's writes are idempotent.
+// right. Each job queues its own copy of the events (at-least-once), which
+// is fine because the consumer's writes are idempotent. The fake Plaid holds
+// both requests until both have arrived, so the two syncs really do overlap:
+// without that, the first usually commits its cursor before the second
+// starts, and the second just finds nothing new.
 func TestSyncIT_ConcurrentDuplicateSyncsConverge(t *testing.T) {
 	h := newHarness(t)
 	h.plaid.on("", page{
@@ -196,6 +225,7 @@ func TestSyncIT_ConcurrentDuplicateSyncsConverge(t *testing.T) {
 		Removed: []string{"pend"},
 		Next:    "c1",
 	}.reply())
+	h.plaid.overlap(2)
 
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
