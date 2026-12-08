@@ -19,9 +19,9 @@ jobs:
         with:
           go-version-file: ingestion/go.mod
           cache-dependency-path: ingestion/go.sum
-      - name: Start Redpanda
+      - name: Start Postgres and Redpanda
         working-directory: .
-        run: docker compose up -d --wait redpanda
+        run: docker compose up -d --wait postgres redpanda
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
