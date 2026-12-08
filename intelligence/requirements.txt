@@ -1,11 +1,15 @@
-fastapi
-uvicorn[standard]
-sqlalchemy
-psycopg2-binary
-aiokafka
-python-dotenv
-pydantic
-anthropic
-mcp[cli]
-pytest
-jsonschema
+# Direct dependencies, pinned to the versions tested on the dev machine, so CI
+# and every laptop install the same thing. Upgrade on purpose: change a pin,
+# run the tests, commit. (An unpinned sqlalchemy once let CI install 2.1,
+# whose default Postgres driver differs from 2.0's; see docs/bugs.md.)
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+sqlalchemy==2.0.52
+psycopg2-binary==2.9.12
+aiokafka==0.14.0
+python-dotenv==1.2.3
+pydantic==2.13.4
+anthropic==1.2.0
+mcp[cli]==2.1.1
+pytest==9.2.0
+jsonschema==4.26.0

@@ -49,6 +49,7 @@ group them by area, so they aren't always in numeric order.
 | 29 | Removal events are built from the stored copy of the transaction | Transactions sync |
 | 30 | Removed transactions are not re-scored; their old risk signal is kept | Risk |
 | 31 | Python database tests run in a throwaway schema inside a rolled-back transaction | Testing |
+| 32 | Pin direct Python dependencies and name the database driver explicitly | Infrastructure |
 
 ---
 
@@ -557,3 +558,24 @@ database skips the tests on a laptop but fails them in CI.
 
 **Revisit when:** the schemas drift in a way that matters. Then run Go's migrations into the test
 schema instead of `create_all`.
+
+### 32. Pin direct Python dependencies and name the database driver explicitly
+
+**Decision:** `intelligence/requirements.txt` pins every direct dependency with `==`, at the
+versions tested locally. Database URLs name the driver: `postgresql+psycopg2://`, not
+`postgresql://`.
+
+**Why:** CI installed SQLAlchemy 2.1 while the laptop had 2.0. In 2.1 a bare `postgresql://` URL
+means the `psycopg` (v3) driver, which isn't installed, so CI failed on import (see `bugs.md`).
+- Pinning makes CI test exactly what runs locally.
+- An explicit driver means the URL can't change meaning in a future SQLAlchemy release.
+
+This reverses the earlier "unpinned" choice. That was made to work around a build failure on
+Python 3.14, which is no longer a problem because the pinned versions all have 3.14 wheels.
+
+**Trade-off:**
+- Upgrades are now manual: change a pin, run the tests, commit.
+- Only *direct* dependencies are pinned. Transitive ones can still drift between installs.
+
+**Revisit when:** a transitive dependency causes a difference between CI and a laptop. Then move
+to a full lock file (pip-tools `requirements.lock` or uv).

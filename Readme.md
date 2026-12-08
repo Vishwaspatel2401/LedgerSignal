@@ -101,7 +101,7 @@ KAFKA_TOPIC=normalized-transactions
 Configure `intelligence/.env`:
 
 ```
-DATABASE_URL=postgresql://ledgersignal:devpassword@localhost:5433/ledgersignal
+DATABASE_URL=postgresql+psycopg2://ledgersignal:devpassword@localhost:5433/ledgersignal
 KAFKA_BROKERS=localhost:19092
 KAFKA_TOPIC=normalized-transactions
 KAFKA_GROUP_ID=intelligence-service
