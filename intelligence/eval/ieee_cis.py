@@ -28,28 +28,17 @@ see it.
 import csv
 import io
 import zipfile
-from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Iterator
+
+from .dataset import EvalTransaction
 
 MEMBER = "train_transaction.csv"
 START_DATE = date(2017, 12, 1)
 SECONDS_PER_DAY = 86400
 ITEM_ID = "eval-ieee-cis"
 CENTS = Decimal("0.01")
-
-
-@dataclass(frozen=True)
-class EvalTransaction:
-    """One dataset row, shaped like a row of the transactions table."""
-    plaid_transaction_id: str
-    account_id: str
-    amount: Decimal
-    currency: str
-    category: str
-    day: date
-    raw: dict
 
 
 def account_id(card1: str, addr1: str, d1: str, day_number: int) -> str:

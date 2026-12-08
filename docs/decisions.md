@@ -73,6 +73,7 @@ group them by area, so they aren't always in numeric order.
 | 53 | IEEE-CIS account = card1 + billing address + the day the card was first used | Testing |
 | 54 | Index transactions by (account_id, transaction_date), found by the real-data run | Risk |
 | 55 | Compare amounts to the average by multiplying, never by dividing by a rounded average | Risk |
+| 56 | Berka measures false alarms: Plaid sign convention, purpose-first categories | Testing |
 
 ---
 
@@ -1031,7 +1032,7 @@ breaker in `/health` and logs rather than failing loudly at startup.
 **Decision:** `python -m intelligence.eval.replay` measures the risk engine against the IEEE-CIS
 fraud labels by running the real system: it writes the transactions as the Go sync would, publishes
 one v2 event each to Kafka, and lets the real intelligence service (3 instances, one per partition)
-score them. Everything happens in a separate database (`ledgersignal_eval`, recreated each run; the
+score them. Everything happens in a separate database per dataset (`ledgersignal_ieee_eval`, recreated each run; the
 tool refuses any name not ending in `_eval`) and a separate topic. The labels are never written to
 the database: the report reads them back from the zip. A plain-Python copy of the rules
 (`eval/reference_rules.py`) scores the same data in memory, and the report counts every transaction
@@ -1110,3 +1111,32 @@ average is affected.
 **Revisit when:** a rule needs a true division, for example a ratio between two averages. Then
 compare cross-multiplied there too.
 
+### 56. Berka measures false alarms: Plaid sign convention, purpose-first categories
+
+**Decision:** the second real dataset is Berka (1,056,320 transactions on 4,500 Czech current
+accounts, 1993–1998), replayed through the same pipeline as IEEE-CIS in its own database
+(`ledgersignal_berka_eval`) and topic. It has no fraud labels, so it's reported as a false-alarm
+rate: alerts per account per month and the share of accounts ever flagged. Mapping:
+- Money in (`PRIJEM`) becomes a negative amount, money out positive, as Plaid does.
+- The category is the payment's stated purpose (`k_symbol`: pension, household bill, loan, interest,
+  fee, insurance) when it has one, else the kind of operation (cash deposit, cash withdrawal, card
+  withdrawal, transfer in or out).
+- The currency is CZK; account and transaction IDs keep their Berka numbers with a `berka` prefix.
+
+**Why:** precision on IEEE-CIS says how good a flag is; it doesn't say how many flags ordinary
+customers get, and that's what decides whether anyone would read them. Berka is real bank-account
+data with real histories of years, which IEEE-CIS (card payments, short histories) isn't. The
+purpose is more specific than the operation (a pension and a salary are both "transfer in"), so it
+wins when present.
+
+**Trade-off:** every flag counts as wrong, which overstates false alarms if any of it is real fraud.
+The 1990s Czech data doesn't look like a US Plaid user's account (no card purchases to speak of,
+cash-heavy). And there's no licence stated, so only code and aggregates are published.
+
+**Found:** 6.6% flagged, 0.37 alerts per account-month, 99.7% of accounts flagged at least once.
+Money in is flagged at 13.4% against 2.3% for money out: the amount rule averages `abs(amount)` over
+both directions, and the small monthly interest credits and fees drag the average down. History
+length also made scoring 4x slower than on IEEE-CIS (see decision 54's "revisit when").
+
+**Revisit when:** the amount rule is changed to keep separate baselines for money in and money
+out. Re-run both datasets then: Berka should drop sharply, IEEE-CIS (all purchases) shouldn't move.
