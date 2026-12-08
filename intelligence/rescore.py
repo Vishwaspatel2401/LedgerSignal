@@ -12,7 +12,8 @@ What it does, for every live transaction that has a risk signal:
   - If anything differs, it writes the new score, level and reasons, and
     clears risk_summary. That summary was Claude's explanation of the *old*
     reasons; leaving it would show an explanation that contradicts the data
-    next to it. No summary is better than a wrong one.
+    next to it. No summary is better than a wrong one. The row goes back in
+    the enrichment queue, so the worker writes a fresh one.
   - income_classification is never touched: it describes the transaction
     itself, not its risk reasons.
 
@@ -78,6 +79,8 @@ def rescore(session: Session, *, dry_run: bool = False) -> RescoreResult:
             signal.risk_level = new.level
             signal.reasons = new.reasons
             signal.risk_summary = None
+            signal.enriched_at = None
+            signal.enrichment_attempts = 0
             signal.updated_at = func.now()
 
     if dry_run:

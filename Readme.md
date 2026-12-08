@@ -32,7 +32,9 @@ Plaid Sandbox
 │ intelligence (Python, :8000)     │        │ mcp_server (stdio)   │
 │  aiokafka consumer, 3 retries    │        │  3 tools over the DB │
 │  risk engine (point-in-time)     │        └──────────────────────┘
-│  Claude enrichment               │
+│   → rule score saved, no Claude  │
+│  enrichment worker → Claude      │
+│   (8s timeout, circuit breaker)  │
 │  FastAPI: REST + NL query        │
 └──────┬───────────────────┬───────┘
        │                   │ still failing after retries, or invalid
@@ -47,6 +49,11 @@ Plaid Sandbox
 The two services never call each other. Kafka is the only channel between them, so the
 latency-sensitive ingestion path never blocks on the LLM-dependent enrichment path. If the
 Python service is down, events queue on the topic and webhook handling is unaffected.
+
+Inside the Python service, the same idea applies to Claude. The consumer saves the rule-based
+score and never calls Claude. A separate enrichment worker adds Claude's summaries afterwards,
+with an 8-second timeout and a circuit breaker. If Claude is slow, rate-limited or down, scoring
+runs at full speed and summaries wait in a queue until it's back.
 
 Go never writes to Postgres and Kafka in the same step. A sync stores its changes, one `outbox`
 row per event, and the new cursor in a single database transaction. A background relay then
@@ -80,7 +87,10 @@ intelligence/         Python service
   main.py             FastAPI app, consumer lifespan
   consumer.py         aiokafka consumer loop
   risk_engine.py      rule-based scoring
-  enrichment.py       Claude risk summaries + income classification
+  enrichment.py       one Claude call: summary + income classification, bounded
+  enrichment_worker.py  fills in summaries after scoring; --drain for backlogs
+  circuit_breaker.py  stops calling Claude during an outage
+  fake_claude.py      fake Claude API for tests and drills
   nl_query.py         natural-language query via Claude tool use
   queries.py          shared read queries
   mcp_server.py       MCP server exposing the same queries
@@ -133,8 +143,13 @@ ANTHROPIC_API_KEY=...
 Optional: `KAFKA_DLQ_TOPIC` (default `<KAFKA_TOPIC>.dlq`). Each service creates the
 topic it writes to on startup, so there's no topic setup step.
 
-Leaving `ANTHROPIC_API_KEY` unset is supported. Enrichment no-ops cleanly instead of
-failing, which is useful for bulk rule-engine testing without per-transaction API cost.
+Leaving `ANTHROPIC_API_KEY` unset is supported. Scoring works the same; rows simply wait
+for a summary. To fill in summaries later (after adding the key, after an outage, or after
+`rescore` cleared some):
+
+```bash
+intelligence/venv/bin/python -m intelligence.enrichment_worker --drain
+```
 
 Run the three processes:
 
@@ -182,7 +197,7 @@ Rejections are written to `audit_log`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Liveness |
+| GET | `/health` | Liveness, plus the Claude circuit state and how many rows await a summary |
 | GET | `/transactions?limit=` | Recent transactions left-joined with their risk signal |
 | GET | `/accounts` | Linked items with transaction counts |
 | GET | `/summary` | Account count, 7-day flagged counts, 30-day spend |
@@ -292,8 +307,10 @@ It only rewrites rows whose score, level or reasons changed, all in one database
 It clears their Claude `risk_summary`, because that summary explained the old reasons, and it
 keeps `income_classification`. Running it twice changes nothing the second time.
 
-Claude then adds a plain-English `risk_summary` for flagged transactions, and classifies
-credits as salary, gig income, transfer, refund, or other.
+Claude then adds a plain-English `risk_summary`, and classifies credits as salary, gig
+income, transfer, refund, or other. That happens after the score is saved, in the enrichment
+worker, highest risk first. A summary is only saved if the row's score, level and reasons are
+still the ones it describes.
 
 ## Evaluation
 
@@ -390,6 +407,22 @@ retry and dead-letter path with fakes, plus a real-broker test that sends good, 
 poison messages through the consumer and checks the dead-letter topic, the committed offsets,
 and replay.
 
+Claude failures are tested through the real Anthropic SDK against `fake_claude.py`, a local
+HTTP server that can answer, hang, time out, return 429, 500 or 529, return non-JSON, or drop
+the connection. The tests check which failures count as an outage (they feed the circuit
+breaker and cost the row nothing) and which count against the row (retried 3 times), that an
+open breaker sends no requests at all, and that the queue survives redelivered messages and
+re-scores without keeping a summary of out-of-date reasons.
+
+**Claude-down drill** (isolated database and topic, real Go and Python services, fake Claude):
+
+| Phase | Result |
+| --- | --- |
+| Claude healthy | 50 transactions: scores saved 0.6s after the sync, summaries 2.2s |
+| Claude hangs | Scores saved in 0.9s; breaker opened after 10 requests; 50 summaries waiting |
+| Claude back | Backlog drained 4s later, 50 requests, breaker closed |
+| Same hang, old code | 0 of 50 scored in 90s while `/health` said ok; one message per 2 minutes |
+
 The Kafka and Postgres tests need `docker compose up -d`. Without it they're skipped locally;
 in CI they fail instead.
 
@@ -402,6 +435,7 @@ in CI they fail instead.
 | Kafka producer and consumer | Done |
 | Rule-based risk engine | Done |
 | Claude enrichment, NL query, MCP | Done |
+| Claude off the scoring path: worker, timeouts, circuit breaker | Done |
 | Security hardening and audit logging | Done |
 | Transactions sync: cursor, pagination, modified and removed | Done |
 | Dead-letter topic, retries, replay | Done |

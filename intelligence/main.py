@@ -9,6 +9,7 @@ when the app starts, and stops cleanly when it shuts down.
 """
 import asyncio
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -19,6 +20,8 @@ from pydantic import BaseModel
 from . import queries
 from .consumer import consume_forever
 from .db import SessionLocal
+from .enrichment import Enricher, claude_breaker, make_client
+from .enrichment_worker import backlog, run_forever
 from .nl_query import answer_question
 
 logging.basicConfig(level=logging.INFO)
@@ -45,12 +48,32 @@ async def lifespan(app: FastAPI):
     # its own process/container instead, scaled independently of the API.
     consumer_task = asyncio.create_task(consume_forever())
     consumer_task.add_done_callback(_on_consumer_done)
+
+    # Claude enrichment runs beside the consumer, not inside it (decision
+    # 49): scoring never waits on Claude. Off when no key is set.
+    stop_enrichment = threading.Event()
+    enrichment_thread = None
+    client = make_client()
+    if client is None:
+        logger.info("ANTHROPIC_API_KEY not set: Claude enrichment is off; rule scores are still saved")
+    else:
+        enrichment_thread = threading.Thread(
+            target=run_forever, args=(SessionLocal, Enricher(client), stop_enrichment),
+            name="enrichment-worker", daemon=True,
+        )
+        enrichment_thread.start()
+
     yield
+
+    stop_enrichment.set()
     consumer_task.cancel()
     try:
         await consumer_task
     except asyncio.CancelledError:
         pass
+    if enrichment_thread is not None:
+        # At most one in-flight Claude call to wait for, which is bounded.
+        await asyncio.to_thread(enrichment_thread.join, 30)
 
 
 app = FastAPI(title="LedgerSignal Intelligence Service", lifespan=lifespan)
@@ -76,7 +99,18 @@ async def health():
             status_code=503,
             content={"status": "consumer_stopped", "error": repr(consumer_error)},
         )
-    return {"status": "ok"}
+
+    def _backlog() -> int:
+        with SessionLocal() as session:
+            return backlog(session)
+
+    # Claude being down is not unhealthy: scoring still works. It's reported
+    # so it's visible, not turned into a 503.
+    return {
+        "status": "ok",
+        "claude_circuit": claude_breaker.state,
+        "awaiting_enrichment": await asyncio.to_thread(_backlog),
+    }
 
 
 @app.get("/transactions")
