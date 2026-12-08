@@ -3,11 +3,9 @@ package kafka
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
-	"strconv"
 	"testing"
 	"time"
 
@@ -39,33 +37,11 @@ func requireBroker(t *testing.T) {
 }
 
 // ensureTopic creates the test topic with 3 partitions if it doesn't exist,
-// so the tests never depend on someone having run `rpk topic create` by hand.
-// Topics are created through the cluster's controller broker.
+// using the same EnsureTopic the service runs on startup.
 func ensureTopic(t *testing.T) {
 	t.Helper()
-	conn, err := kafkago.Dial("tcp", testBrokerAddr)
-	if err != nil {
-		t.Fatalf("dial broker: %v", err)
-	}
-	defer conn.Close()
-
-	controller, err := conn.Controller()
-	if err != nil {
-		t.Fatalf("find controller: %v", err)
-	}
-	ctrl, err := kafkago.Dial("tcp", net.JoinHostPort(controller.Host, strconv.Itoa(controller.Port)))
-	if err != nil {
-		t.Fatalf("dial controller: %v", err)
-	}
-	defer ctrl.Close()
-
-	err = ctrl.CreateTopics(kafkago.TopicConfig{
-		Topic:             testTopic,
-		NumPartitions:     3,
-		ReplicationFactor: 1,
-	})
-	if err != nil && !errors.Is(err, kafkago.TopicAlreadyExists) {
-		t.Fatalf("create topic %s: %v", testTopic, err)
+	if err := EnsureTopic(testBrokerAddr, testTopic, TopicPartitions); err != nil {
+		t.Fatalf("ensure topic %s: %v", testTopic, err)
 	}
 }
 

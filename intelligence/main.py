@@ -12,6 +12,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -21,6 +22,19 @@ from .db import SessionLocal
 from .nl_query import answer_question
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Set if the consumer task stops on its own (e.g. the DLQ was unreachable).
+# /health reports it, so a dead consumer can't hide behind a live web server.
+consumer_error: BaseException | None = None
+
+
+def _on_consumer_done(task: asyncio.Task) -> None:
+    global consumer_error
+    if task.cancelled():
+        return  # normal shutdown
+    consumer_error = task.exception()
+    logger.critical("Kafka consumer stopped: %r", consumer_error, exc_info=consumer_error)
 
 
 @asynccontextmanager
@@ -30,6 +44,7 @@ async def lifespan(app: FastAPI):
     # single-instance dev setup; a real deployment might run the consumer as
     # its own process/container instead, scaled independently of the API.
     consumer_task = asyncio.create_task(consume_forever())
+    consumer_task.add_done_callback(_on_consumer_done)
     yield
     consumer_task.cancel()
     try:
@@ -54,6 +69,13 @@ app.add_middleware(
 
 @app.get("/health")
 async def health():
+    if consumer_error is not None:
+        # 503 so a load balancer or orchestrator restarts the process, which
+        # re-reads the uncommitted message from Kafka.
+        return JSONResponse(
+            status_code=503,
+            content={"status": "consumer_stopped", "error": repr(consumer_error)},
+        )
     return {"status": "ok"}
 
 

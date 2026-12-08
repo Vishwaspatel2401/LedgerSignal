@@ -21,6 +21,11 @@ KAFKA_BROKERS = os.environ["KAFKA_BROKERS"]
 KAFKA_TOPIC = os.environ["KAFKA_TOPIC"]
 KAFKA_GROUP_ID = os.environ["KAFKA_GROUP_ID"]
 
+# Where messages go when they can't be processed (see consumer.py). Defaults
+# to "<main topic>.dlq" so it never needs setting in a normal setup.
+KAFKA_DLQ_TOPIC = os.environ.get("KAFKA_DLQ_TOPIC", f"{KAFKA_TOPIC}.dlq")
+KAFKA_DLQ_REPLAY_GROUP_ID = os.environ.get("KAFKA_DLQ_REPLAY_GROUP_ID", "intelligence-dlq-replay")
+
 # Phase 6 — Claude-powered enrichment (risk summaries, income classification).
 # Read with .get, not os.environ[...]: an empty/missing key shouldn't crash
 # the whole service on startup — enrichment.py checks for it and skips
