@@ -349,6 +349,19 @@ the published events:
 | Re-added after removal | Live again |
 | Added and removed in one sync | Ends removed |
 
+A second test, `sync_recorded_test.go`, replays **real Plaid Sandbox responses** through the same
+path. `cmd/record-sandbox-sync` links Plaid's `user_transactions_dynamic` test user, syncs it,
+calls `/transactions/refresh` so pending transactions post, syncs again, and saves every raw
+response. The recording has 331 transactions on 7 accounts, then 15 pending transactions posting:
+each pending ID in `removed`, and its posted version in `added` with `pending_transaction_id`
+pointing back. The test checks every stored row and event against an expected state worked out
+independently from the recording, and checks that no posted transaction is counted alongside
+its pending one. To re-record (needs Plaid Sandbox keys in `ingestion/.env`):
+
+```bash
+cd ingestion && go run ./cmd/record-sandbox-sync
+```
+
 These need `docker compose up -d`. Without it they're skipped locally; in CI they fail instead.
 
 ```bash
