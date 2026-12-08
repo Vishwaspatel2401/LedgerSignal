@@ -327,6 +327,30 @@ cd ingestion && go test ./...
 Covers AES-GCM round-trip and tamper detection, worker retry and backoff, webhook signature
 accept and reject, storage, the Plaid client, and the Kafka producer.
 
+It also runs **sync integration tests** (`internal/api/sync_integration_test.go`): the
+`/transactions/sync` edge cases Plaid's docs warn about, end to end. The real Plaid client calls
+a scripted fake Plaid server, and the real sync writes to a fresh Postgres schema built by the
+real migrations and publishes to Redpanda. Each scenario checks the stored rows, the cursor and
+the published events:
+
+| Scenario | Checks |
+| --- | --- |
+| Initial sync across 3 pages | All pages applied, cursor saved once at the end |
+| Modified amount | Updated in place, no duplicate |
+| Removed | Soft-deleted, out of totals, removal event sent |
+| Pending → posted with a new ID | Counted once, not twice |
+| Hold amount differs from posted | Posted amount wins |
+| Mutation during pagination | Restarts from the original cursor, ends on fresh data |
+| Plaid fails on page 3 of 3 | Nothing stored, retry completes with no gaps or duplicates |
+| Kafka fails after the DB commit | Cursor not saved, retry recovers every event |
+| Duplicate webhook, run concurrently | Same final state |
+| Empty sync | Nothing changes, cursor advances |
+| Modified twice in one sync | Last version wins |
+| Re-added after removal | Live again |
+| Added and removed in one sync | Ends removed |
+
+These need `docker compose up -d`. Without it they're skipped locally; in CI they fail instead.
+
 ```bash
 cd dashboard && npm run lint && npm run build
 ```
