@@ -34,7 +34,8 @@ def setup_account(session):
     add_txn(session, "big", "60.00", day=D)
 
 
-CORRECT_BIG = (Decimal("40.00"), "MEDIUM", ["Amount is 6.0x this account's average outgoing transaction"])
+CORRECT_BIG = (Decimal("40.00"), "MEDIUM",
+               ["Amount is 6.0x this account's average outgoing FOOD_AND_DRINK transaction (5 earlier)"])
 
 
 def test_stale_signal_is_corrected_and_its_summary_cleared(db_session):

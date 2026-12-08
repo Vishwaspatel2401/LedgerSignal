@@ -96,19 +96,20 @@ def eval_txn(pid, amount, day, account="acct-a", category="W"):
     return ieee_cis.EvalTransaction(pid, account, Decimal(amount), "USD", category, day, {})
 
 
-# Each scenario is one rule (or a boundary of one).
+# Each scenario is one rule (or a boundary of one). The amount rule needs
+# MIN_AMOUNT_HISTORY (5) earlier transactions, so most accounts start with 5.
 SCENARIO = [
-    # acct-a: average 10.00 over two earlier days.
-    eval_txn("a-1", "10.00", D - timedelta(days=2)),
-    eval_txn("a-2", "10.00", D - timedelta(days=1)),
+    # acct-a: five earlier 10.00s in category W.
+    *[eval_txn(f"a-{i}", "10.00", D - timedelta(days=5 - i)) for i in range(5)],
     eval_txn("a-exactly-3x", "30.00", D),               # medium amount, boundary
+    # A category the account has never used has no history of its own, so
+    # it's compared with all its outgoing transactions instead: 5x those.
     eval_txn("a-exactly-5x", "50.00", D, category="C"),  # high amount + new category
     # acct-b: five on one day -> velocity for all five; the first day also
     # means "new category" for each.
     *[eval_txn(f"b-{i}", "5.00", D, account="acct-b") for i in range(5)],
-    # acct-c: one day earlier than a big same-day purchase, which must not
-    # count in the average.
-    eval_txn("c-1", "20.00", D - timedelta(days=1), account="acct-c"),
+    # acct-c: a big same-day purchase must not count in the average.
+    *[eval_txn(f"c-{i}", "20.00", D - timedelta(days=i + 1), account="acct-c") for i in range(5)],
     eval_txn("c-huge", "9000.00", D, account="acct-c"),
     eval_txn("c-target", "59.99", D, account="acct-c"),  # just under 3x
     # acct-d: the case the full replay found (ieee-3358868). 34.00 over 6
@@ -117,21 +118,32 @@ SCENARIO = [
     *[eval_txn(f"d-{i}", amt, D - timedelta(days=1), account="acct-d")
       for i, amt in enumerate(["4.00", "5.00", "5.00", "6.00", "6.00", "8.00"])],
     eval_txn("d-exactly-3x-repeating", "17.00", D, account="acct-d"),
-    # acct-e: Berka in miniature (decision 59). Six 1.00 interest credits
-    # (money in is negative, as in Plaid) and two 100.00 payments. One
-    # average over both is 25.75, so an ordinary 150.00 payment looked 5.8x
-    # and a 6.00 deposit, 6x the usual deposit, looked small.
-    *[eval_txn(f"e-interest-{i}", "-1.00", D - timedelta(days=10 - i), account="acct-e")
+    # acct-e: money in and money out don't mix (decision 59). Six 1.00
+    # interest credits (money in is negative, as in Plaid) and five 100.00
+    # payments.
+    *[eval_txn(f"e-interest-{i}", "-1.00", D - timedelta(days=20 - i), account="acct-e")
       for i in range(6)],
-    eval_txn("e-pay-1", "100.00", D - timedelta(days=4), account="acct-e"),
-    eval_txn("e-pay-2", "100.00", D - timedelta(days=3), account="acct-e"),
+    *[eval_txn(f"e-pay-{i}", "100.00", D - timedelta(days=10 - i), account="acct-e") for i in range(5)],
     eval_txn("e-pay-normal", "150.00", D, account="acct-e"),   # 1.5x payments
     eval_txn("e-deposit-6x", "-6.00", D, account="acct-e"),    # 6x deposits
     eval_txn("e-zero", "0.00", D, account="acct-e"),           # no direction
     # acct-f: the first deposit has no earlier deposits to compare with.
     *[eval_txn(f"f-pay-{i}", "10.00", D - timedelta(days=i + 1), account="acct-f")
-      for i in range(3)],
+      for i in range(5)],
     eval_txn("f-first-deposit", "-100.00", D, account="acct-f"),
+    # acct-g: Berka in miniature (decision 60). Twenty 5.00 monthly fees and
+    # six 1,000.00 cash withdrawals, all money out. One outgoing average is
+    # 234.62, so an ordinary withdrawal looked 4.3x; each against its own
+    # category, the withdrawal is 1x and a 30.00 fee is 6x.
+    *[eval_txn(f"g-fee-{i}", "5.00", D - timedelta(days=40 - i), account="acct-g", category="FEES")
+      for i in range(20)],
+    *[eval_txn(f"g-cash-{i}", "1000.00", D - timedelta(days=15 - i), account="acct-g", category="CASH")
+      for i in range(6)],
+    eval_txn("g-cash-normal", "1000.00", D, account="acct-g", category="CASH"),
+    eval_txn("g-fee-6x", "30.00", D, account="acct-g", category="FEES"),
+    # acct-h: two earlier transactions aren't enough to say what's typical.
+    *[eval_txn(f"h-{i}", "10.00", D - timedelta(days=i + 1), account="acct-h") for i in range(2)],
+    eval_txn("h-big", "100.00", D, account="acct-h"),
 ]
 
 
@@ -159,7 +171,7 @@ def test_reference_rules_scenario_results():
     r = reference_rules.score_all(SCENARIO)
     R = reference_rules
 
-    assert r["a-1"].rules == {R.NEW_CATEGORY} and r["a-1"].level == "LOW"
+    assert r["a-0"].rules == {R.NEW_CATEGORY} and r["a-0"].level == "LOW"
     assert r["a-exactly-3x"].rules == {R.AMOUNT_MEDIUM} and r["a-exactly-3x"].level == "MEDIUM"
     assert r["a-exactly-5x"].rules == {R.AMOUNT_HIGH, R.NEW_CATEGORY} and r["a-exactly-5x"].level == "HIGH"
     assert r["b-0"].rules == {R.VELOCITY, R.NEW_CATEGORY} and r["b-0"].score == 40
@@ -167,10 +179,14 @@ def test_reference_rules_scenario_results():
     assert r["c-target"].rules == set()  # 59.99 / 20.00 < 3; the same-day 9000 isn't history
     assert r["d-exactly-3x-repeating"].rules == {R.AMOUNT_MEDIUM}
     # Money in and money out each against their own history (decision 59).
-    assert r["e-pay-normal"].rules == set()            # was HIGH: 150 / 25.75 = 5.8x
-    assert r["e-deposit-6x"].rules == {R.AMOUNT_HIGH}  # was nothing: 6 / 25.75
+    assert r["e-pay-normal"].rules == set()
+    assert r["e-deposit-6x"].rules == {R.AMOUNT_HIGH}
     assert r["e-zero"].rules == set()
-    assert r["f-first-deposit"].rules == set()         # was HIGH: 10x the payments
+    assert r["f-first-deposit"].rules == set()
+    # Each kind of transaction against its own kind, and enough history (decision 60).
+    assert r["g-cash-normal"].rules == set()        # was MEDIUM: 1000 / 234.62 = 4.3x
+    assert r["g-fee-6x"].rules == {R.AMOUNT_HIGH}   # was nothing: 30 / 234.62
+    assert r["h-big"].rules == set()                # was HIGH: 10x, from 2 transactions
 
 
 def test_account_definition_changes_the_answer():

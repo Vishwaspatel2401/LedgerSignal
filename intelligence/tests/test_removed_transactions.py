@@ -55,8 +55,9 @@ def event_for(plaid_id, amount, event_type="added"):
 
 def test_average_ignores_removed_transactions(db_session):
     # Live history averages 10.00. A removed 1000.00 row would drag the
-    # average up to 257.50 and hide that 50.00 is 5x normal.
-    for i in range(3):
+    # average up to 175.00 and hide that 50.00 is 5x normal. (Five live rows:
+    # the rule needs MIN_AMOUNT_HISTORY of them.)
+    for i in range(5):
         add_txn(db_session, f"live-{i}", "10.00", day=TODAY - timedelta(days=10 + i))
     add_txn(db_session, "removed-big", "1000.00", day=TODAY - timedelta(days=20), removed=True)
     add_txn(db_session, "new", "50.00", day=TODAY - timedelta(days=1))

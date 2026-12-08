@@ -35,6 +35,10 @@ from .schemas import NormalizedTransactionEvent
 LARGE_AMOUNT_HIGH_RATIO = Decimal("5")  # amount is >= 5x the account's average -> high-weight flag
 LARGE_AMOUNT_MEDIUM_RATIO = Decimal("3")  # amount is >= 3x the account's average -> medium-weight flag
 VELOCITY_THRESHOLD = 5           # this many same-day transactions -> flag
+# The amount rule needs this many earlier transactions to compare with, in
+# the same category if it has that many, else in the same direction. Fewer
+# than that and "typical for this account" is a guess (decision 60).
+MIN_AMOUNT_HISTORY = 5
 
 SCORE_LARGE_AMOUNT_HIGH = 40
 SCORE_LARGE_AMOUNT_MEDIUM = 20
@@ -100,13 +104,18 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     # not against some global threshold? A $2,000 transaction is normal for
     # one account and wildly out of pattern for another.
     #
-    # Money in and money out have separate baselines: a deposit is compared
-    # with the account's earlier deposits, a payment with its earlier
-    # payments (Plaid: positive is money out). One average over both let
-    # small monthly interest credits and fees drag the baseline down, so on
-    # real bank data every salary-sized deposit looked large: money in was
-    # flagged at 13.4%, money out at 2.3% (decision 59). A zero amount has
-    # no direction and can't be large, so the rule skips it.
+    # "Typical for this account" means, in order:
+    #   1. the account's earlier transactions in the same category and the
+    #      same direction (a cash withdrawal against earlier cash withdrawals),
+    #   2. if that category has fewer than MIN_AMOUNT_HISTORY, all its earlier
+    #      transactions in the same direction, so a large first purchase in a
+    #      new category is still compared with something,
+    #   3. if that's fewer than MIN_AMOUNT_HISTORY too, nothing: no flag.
+    # Money in and money out never mix (decision 59; Plaid: positive is money
+    # out). Within a direction, different kinds of transaction don't mix
+    # either: on real bank data a monthly fee and a cash withdrawal are both
+    # money out, and averaging them made every withdrawal look large
+    # (decision 60). A zero amount has no direction and is skipped.
     #
     # Compared as amount * count >= ratio * total, not amount / average:
     # the average is usually a repeating decimal, and Postgres rounds it.
@@ -116,15 +125,26 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     if txn.amount != 0:
         money_out = txn.amount > 0
         same_direction = Transaction.amount > 0 if money_out else Transaction.amount < 0
-        total, count = (
-            session.query(func.sum(func.abs(Transaction.amount)), func.count())
-            .filter(*earlier, same_direction)
-            .one()
-        )
-        if count and total and total > 0:
+
+        def history(*narrower):
+            return (
+                session.query(func.sum(func.abs(Transaction.amount)), func.count())
+                .filter(*earlier, same_direction, *narrower)
+                .one()
+            )
+
+        direction = "outgoing" if money_out else "incoming"
+        total, count = history(Transaction.category == txn.category) if txn.category else (None, 0)
+        compared_with = f"{direction} {txn.category}"
+        if count < MIN_AMOUNT_HISTORY:
+            total, count = history()
+            compared_with = direction
+        if count >= MIN_AMOUNT_HISTORY and total and total > 0:
             ratio = amount * count / total  # only for the reason text
-            baseline = "outgoing" if money_out else "incoming"
-            reason = f"Amount is {ratio:.1f}x this account's average {baseline} transaction"
+            reason = (
+                f"Amount is {ratio:.1f}x this account's average {compared_with} transaction"
+                f" ({count} earlier)"
+            )
             if amount * count >= LARGE_AMOUNT_HIGH_RATIO * total:
                 score += SCORE_LARGE_AMOUNT_HIGH
                 reasons.append(reason)
