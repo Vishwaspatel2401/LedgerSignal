@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from .models import Item, RiskSignal, Transaction, is_live
 
 # Pulls the "3.4x" back out of risk_engine's own reason string ("Amount is
-# 3.4x this account's average transaction size") rather than storing the
+# 3.4x this account's average outgoing transaction") rather than storing the
 # raw ratio as a separate column — the dashboard's risk-scatter view wants
 # it, but it's derived data, not something the schema needs to carry.
 _RATIO_PATTERN = re.compile(r"(\d+\.?\d*)x")

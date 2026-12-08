@@ -41,9 +41,9 @@ The dataset has no account ID, so one is built (decision 53). Same rules, same d
 
 ## Speed
 
-- Whole run through Kafka: 590,540 scored in 11.2 min (878 per second, 3 service instance(s), 3 partitions)
-- First to last stored score: 11.1 min
-- Risk engine alone, 500 random transactions: median 1.0 ms, p95 1.3 ms
+- Whole run through Kafka: 590,540 scored in 12.1 min (810 per second, 3 service instance(s), 3 partitions)
+- First to last stored score: 12.0 min
+- Risk engine alone, 500 random transactions: median 1.3 ms, p95 3.1 ms
 
 ## What this does and doesn't show
 

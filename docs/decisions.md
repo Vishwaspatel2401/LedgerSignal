@@ -76,6 +76,7 @@ group them by area, so they aren't always in numeric order.
 | 56 | Berka measures false alarms: Plaid sign convention, purpose-first categories | Testing |
 | 57 | The history index covers every column the rules read, so they never touch the table | Risk |
 | 58 | A commit refused by a rebalance is skipped, not fatal | Reliability |
+| 59 | Money in and money out each have their own amount baseline | Risk |
 
 ---
 
@@ -1145,6 +1146,8 @@ length also made scoring 4x slower than on IEEE-CIS (see decision 54's "revisit 
 **Revisit when:** the amount rule is changed to keep separate baselines for money in and money
 out. Re-run both datasets then: Berka should drop sharply, IEEE-CIS (all purchases) shouldn't move.
 
+**Revisited:** done in decision 59.
+
 ### 57. The history index covers every column the rules read, so they never touch the table
 
 **Decision:** migration 000010 replaces 000009's index with
@@ -1197,3 +1200,41 @@ every time.
 
 **Revisit when:** commits are batched (decision 34's "revisit when"). Then commit what's been handled
 in a rebalance listener's `on_partitions_revoked`, so fewer messages are scored twice.
+
+### 59. Money in and money out each have their own amount baseline
+
+**Decision:** the large-amount rule compares a deposit only with the account's earlier deposits, and
+a payment only with its earlier payments (Plaid's sign: positive is money out). A zero amount has no
+direction and is skipped. The reason says which baseline was used ("6.0x this account's average
+incoming transaction"). The reference rules do the same, and the cross-check scenario pins four
+cases the old rule got wrong.
+
+**Why:** one average over `abs(amount)` in both directions was wrong both ways. On Berka, small
+monthly interest credits dragged it down, so money in was flagged at 13.4% against 2.3% for money
+out. On the dev data, large salary deposits pushed it up and hid unusual spending: a 104.63
+restaurant bill against payments averaging 14.13 wasn't flagged. A deposit and a payment are
+different behaviour, so they're different baselines. The alternative, scoring only money out, would
+never notice an unusual inflow, which is a fraud signal too (mule accounts, bad cheques).
+
+**Result:**
+
+| | Before | After |
+|---|---|---|
+| Berka flagged MEDIUM+ | 6.6% | 4.8% |
+| Berka money in / money out | 13.4% / 2.3% | 4.8% / 4.8% |
+| Berka alerts per account-month | 0.37 | 0.27 |
+| IEEE-CIS (all purchases) | 6.8% precision, 27.4% recall | identical, every score |
+| Dev data money in / money out | 23.7% / 8.9% | 5.0% / 12.6% |
+
+Both replays: 0 cross-check disagreements. Speed unchanged (the direction filter uses `amount`,
+already in the covering index).
+
+**Trade-off:** each baseline has fewer rows than the combined one, so more comparisons rest on one
+or two earlier transactions. An account's first deposit has nothing to compare with and can't be
+flagged as large. Some payments that used to pass are now flagged, correctly by the rule's own
+definition, but it's more alerts on the spending side.
+
+**Revisit when:** the baseline itself is the next problem. Tiny bookkeeping rows (fees, interest)
+still pull each average down: removing them from the Berka baselines in a what-if takes money in
+from 4.8% to 1.9% and money out from 4.8% to 2.6%. A median instead of a mean, and a minimum number
+of earlier transactions before the rule fires, would both address it without category lists.

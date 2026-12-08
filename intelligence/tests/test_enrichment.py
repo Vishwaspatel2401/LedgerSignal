@@ -30,7 +30,7 @@ def make_enricher(fake, breaker=None):
     return Enricher(client, breaker or CircuitBreaker(failure_threshold=3))
 
 
-def inp(amount="-1200.00", level="HIGH", reasons=("Amount is 6.0x this account's average transaction size",)):
+def inp(amount="-1200.00", level="HIGH", reasons=("Amount is 6.0x this account's average incoming transaction",)):
     return EnrichmentInput(
         plaid_transaction_id="t1", merchant_name="Acme Payroll", category="INCOME",
         amount=Decimal(amount), transaction_date=date(2026, 11, 1),

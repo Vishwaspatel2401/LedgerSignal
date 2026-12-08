@@ -336,7 +336,7 @@ Latest run ([full report](docs/results/ieee-cis.md)), flagging MEDIUM or HIGH:
 | Precision | **6.8%**, 1.9x the 3.5% you'd get flagging at random |
 | Recall | **27.4%** of fraud flagged |
 | Cross-check | a separate in-memory implementation of the rules agrees on all 590,540 |
-| Speed | 878 transactions/s through Kafka (3 instances); 1.0 ms median to score one |
+| Speed | 810 transactions/s through Kafka (3 instances); 1.3 ms median to score one |
 
 What it shows:
 - **Velocity does almost all the work** (7.2% precision). The large-amount rules do worse than
@@ -380,20 +380,22 @@ Latest run ([full report](docs/results/berka.md)):
 
 | | Result |
 |---|---|
-| Flagged MEDIUM or HIGH | 6.6% of transactions (HIGH: 0.1%) |
-| Alert load | 0.37 alerts per account per active month; 30% of account-months get one |
-| Accounts flagged at least once | 4,488 of 4,500 |
+| Flagged MEDIUM or HIGH | 4.8% of transactions (HIGH: 0.2%), down from 6.6% |
+| Alert load | 0.27 alerts per account per active month (was 0.37); 22% of account-months get one |
+| Accounts flagged at least once | 4,494 of 4,500 |
 | Cross-check | the in-memory rules agree on all 1,056,320 |
-| Speed | 741 transactions/s through Kafka (3 instances); 1.4 ms median to score one |
+| Speed | 730 transactions/s through Kafka (3 instances); 1.2 ms median to score one |
 
 What it shows:
-- **Almost every customer would get an alert.** At 0.37 a month, 99.7% of accounts are flagged
-  at some point. On IEEE-CIS that flag rate bought 1.9x random precision, so most of these alerts
+- **Almost every customer would still get an alert.** At 0.27 a month, 99.9% of accounts are
+  flagged at some point. On IEEE-CIS that flag rate bought 1.9x random precision, so most of these alerts
   would be noise.
-- **Money in is flagged six times as often as money out** (13.4% against 2.3%). Cash deposits
-  and incoming transfers are 26–29% flagged. The amount rule averages money in and out together,
-  and Berka accounts get small monthly interest credits and fees, so the average is low and every
-  salary-sized deposit looks large. Inflows and outflows need separate baselines.
+- **One average for money in and out was wrong both ways.** Money in was flagged six times as
+  often as money out (13.4% against 2.3%): small monthly interest credits pulled the average down,
+  so salary-sized deposits looked large, while large deposits hid unusual spending. Each direction
+  now has its own baseline ([decision 59](docs/decisions.md)): 4.8% each, IEEE-CIS (all purchases)
+  unchanged. Most of what's left comes from tiny fee and interest rows dragging the averages down;
+  without them in the baselines it would be about 2%.
 - **Long histories made scoring slow, and found a consumer bug.** Berka accounts have a median
   of 208 transactions. The index found an account's rows, but each one was then fetched from the
   table: 4 ms a score and 285/s. A covering index answers the rules from the index alone: 741/s,

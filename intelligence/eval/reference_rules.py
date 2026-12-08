@@ -12,6 +12,8 @@ Two jobs:
 Thresholds and points are imported from risk_engine, so this checks the
 logic, not a copy of the numbers. Same rules as there: amounts and new
 categories compare against earlier days only; velocity counts the whole day.
+Amounts compare with earlier transactions in the same direction only (money
+in with money in, money out with money out), and a zero amount is skipped.
 """
 from collections import defaultdict
 from dataclasses import dataclass
@@ -61,7 +63,9 @@ def score_all(
         for t in history:
             per_day[t.day] += 1
 
-        total, count, seen = Decimal(0), 0, set()
+        # Running (total, count) for money out (+1) and money in (-1).
+        baseline = {1: (Decimal(0), 0), -1: (Decimal(0), 0)}
+        seen = set()
         i = 0
         while i < len(history):
             day = history[i].day
@@ -70,19 +74,27 @@ def score_all(
                 j += 1
             today = history[i:j]
             for t in today:
+                total, count = baseline.get(_direction(t), (Decimal(0), 0))
                 out[t.plaid_transaction_id] = _score_one(t, total, count, seen, per_day[day])
             # Only now does today become "earlier" history.
             for t in today:
-                total += abs(t.amount)
-                count += 1
+                d = _direction(t)
+                if d:
+                    total, count = baseline[d]
+                    baseline[d] = (total + abs(t.amount), count + 1)
                 seen.add(t.category)
             i = j
     return out
 
 
+def _direction(t) -> int:
+    """+1 money out, -1 money in (Plaid's sign convention), 0 for zero."""
+    return (t.amount > 0) - (t.amount < 0)
+
+
 def _score_one(t, total, count, seen, same_day) -> Score:
     score, fired = 0.0, set()
-    if count:
+    if count and total:
         # Exact rational maths, so a ratio of exactly 3 is 3 (decision 55).
         ratio = Fraction(abs(t.amount)) / (Fraction(total) / count)
         if ratio >= Fraction(rules.LARGE_AMOUNT_HIGH_RATIO):
