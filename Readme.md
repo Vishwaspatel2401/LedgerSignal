@@ -81,6 +81,7 @@ ingestion/            Go service
   internal/audit      audit_log writer
   internal/events     Kafka event schema
   migrations/         golang-migrate SQL, embedded and run on startup
+  cmd/migrate         apply migrations without starting the service
   scripts/            Sandbox dataset seeding
 
 intelligence/         Python service
@@ -95,10 +96,11 @@ intelligence/         Python service
   queries.py          shared read queries
   mcp_server.py       MCP server exposing the same queries
   models.py, db.py, schemas.py, config.py
-  eval/               income-classification accuracy suite
+  eval/               income-classification accuracy suite; real-data replay (IEEE-CIS)
 
 dashboard/            React 19 + Vite + d3
 docs/                 design notes, bug log, caveats, project plan
+  results/            generated evaluation reports
 ```
 
 ## Quickstart
@@ -314,6 +316,48 @@ still the ones it describes.
 
 ## Evaluation
 
+### Risk engine against real fraud labels (IEEE-CIS)
+
+The rules are run against [IEEE-CIS Fraud Detection](https://www.kaggle.com/competitions/ieee-fraud-detection):
+590,540 real e-commerce transactions from Vesta, each labelled fraud or not (3.5% fraud). The
+replay goes through the real system: transactions written as the Go sync would, one v2 event each
+through Kafka, scored by three instances of the intelligence service. It uses its own database and
+topic, and the labels are never written to the database.
+
+```bash
+intelligence/venv/bin/python -m intelligence.eval.replay --zip path/to/ieee-fraud-detection.zip
+```
+
+Latest run ([full report](docs/results/ieee-cis.md)), flagging MEDIUM or HIGH:
+
+| | Result |
+|---|---|
+| Flagged | 14.2% of transactions |
+| Precision | **6.8%**, 1.9x the 3.5% you'd get flagging at random |
+| Recall | **27.4%** of fraud flagged |
+| Cross-check | a separate in-memory implementation of the rules agrees on all 590,540 |
+| Speed | 878 transactions/s through Kafka (3 instances); 1.0 ms median to score one |
+
+What it shows:
+- **Velocity does almost all the work** (7.2% precision). The large-amount rules do worse than
+  random on this data (2.5–2.9%), so a "big for this account" purchase isn't a fraud signal here.
+  HIGH (which needs a large amount) is therefore not useful on its own.
+- **The account definition matters as much as the rules.** The dataset has no account ID. Using
+  `card1` alone gives 1.1x random; card + billing address + the card's first-use day gives 1.9x
+  ([decision 53](docs/decisions.md)).
+- **Real volume found two bugs** that demo data never could: a missing index (58 ms → 1 ms per
+  score, decision 54) and a rounding error that missed amounts of exactly 3x (decision 55).
+
+What it isn't: three hand-set rules, not a trained model, so it's no match for competition
+scores. The labels mark a whole customer as fraud after a chargeback, so a fraudster's "normal"
+history is often fraud too, which rules that look for a change from normal can't see.
+
+The data isn't in this repository. The competition rules allow non-commercial use for research
+and education, and don't allow redistributing the data, so only code and aggregate results are
+published here. To reproduce, accept the rules on Kaggle and download the zip.
+
+### Income classification
+
 Income classification is measured, not assumed.
 
 ```bash
@@ -440,6 +484,7 @@ in CI they fail instead.
 | Transactions sync: cursor, pagination, modified and removed | Done |
 | Dead-letter topic, retries, replay | Done |
 | Transactional outbox for Go → Kafka | Done |
+| Real-data evaluation: IEEE-CIS replay, precision and recall | Done |
 | CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
 | React dashboard | In progress |
 | Oracle Cloud deployment | Not started |
