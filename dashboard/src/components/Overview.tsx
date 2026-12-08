@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type SummaryStats, type TransactionRow } from "../api";
-import { RiskPill, formatAmount } from "./RiskPill";
+import { formatAmount } from "../format";
+import { RiskPill } from "./RiskPill";
 
 export function Overview() {
   const [stats, setStats] = useState<SummaryStats | null>(null);

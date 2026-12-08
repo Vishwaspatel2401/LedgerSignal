@@ -29,6 +29,13 @@ services:
       - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
       - --rpc-addr=redpanda:33145
       - --advertise-rpc-addr=redpanda:33145
+      # Off: each service creates the topics it owns on startup, so a typo in
+      # a topic name should fail loudly, not quietly create a new 1-partition
+      # topic. This only applies when the cluster is first created; an
+      # existing broker needs: rpk cluster config set auto_create_topics_enabled false
+      # (--set and its value must be separate items: rpk doesn't accept --set=.)
+      - --set
+      - redpanda.auto_create_topics_enabled=false
     ports:
       - "19092:19092"
       - "9644:9644"
