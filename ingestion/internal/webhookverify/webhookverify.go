@@ -43,6 +43,13 @@ import (
 // making real network calls.
 type KeyFetcher func(ctx context.Context, keyID string) (plaid.JWKPublicKey, error)
 
+// ErrKeyUnavailable means the key couldn't be checked right now (Plaid's key
+// endpoint failed, or lookups are being rate limited), not that the webhook
+// is forged. A KeyFetcher wraps it for those cases, so the handler can answer
+// with a status Plaid retries: Plaid never retries a 401, so answering 401
+// to a genuine webhook during an outage would lose it.
+var ErrKeyUnavailable = errors.New("webhook verification key unavailable")
+
 // maxClockSkew rejects a verification JWT whose iat (issued-at) claim is
 // older than this — Plaid's own recommended replay-protection window.
 const maxClockSkew = 5 * time.Minute
@@ -51,10 +58,23 @@ const maxClockSkew = 5 * time.Minute
 // docs recommend caching them rather than calling /webhook_verification_key/get
 // on every single webhook. Guarded by a mutex since multiple webhook
 // deliveries can arrive concurrently, each on its own goroutine.
+//
+// inflight holds lookups in progress, so concurrent webhooks naming the same
+// uncached key ID wait for one lookup instead of each making their own
+// (decision 63): after a restart, a burst of genuine webhooks would otherwise
+// make one call to Plaid each.
 var (
-	cacheMu sync.Mutex
-	cache   = map[string]plaid.JWKPublicKey{}
+	cacheMu  sync.Mutex
+	cache    = map[string]plaid.JWKPublicKey{}
+	inflight = map[string]*keyLookup{}
 )
+
+// keyLookup is one call to the KeyFetcher that other callers can wait on.
+type keyLookup struct {
+	done chan struct{} // closed when key and err are set
+	key  plaid.JWKPublicKey
+	err  error
+}
 
 // Verify returns nil if rawBody + verificationHeader together prove this
 // request genuinely came from Plaid, unaltered. Any non-nil error means
@@ -124,25 +144,38 @@ func Verify(ctx context.Context, fetchKey KeyFetcher, verificationHeader string,
 
 // getKey checks the cache first, but never trusts a cached key that's been
 // marked expired (Plaid sets ExpiredAt once a key is rotated out) — an
-// expired entry is re-fetched rather than served stale.
+// expired entry is re-fetched rather than served stale. If a lookup for the
+// same key ID is already running, it waits for that one. A failed lookup
+// isn't cached, so the next webhook tries again.
 func getKey(ctx context.Context, fetchKey KeyFetcher, kid string) (plaid.JWKPublicKey, error) {
 	cacheMu.Lock()
-	cached, found := cache[kid]
-	cacheMu.Unlock()
-
-	if found && !cached.ExpiredAt.IsSet() {
+	if cached, found := cache[kid]; found && !cached.ExpiredAt.IsSet() {
+		cacheMu.Unlock()
 		return cached, nil
 	}
-
-	key, err := fetchKey(ctx, kid)
-	if err != nil {
-		return plaid.JWKPublicKey{}, err
+	if l, running := inflight[kid]; running {
+		cacheMu.Unlock()
+		select {
+		case <-l.done:
+			return l.key, l.err
+		case <-ctx.Done():
+			return plaid.JWKPublicKey{}, ctx.Err()
+		}
 	}
+	l := &keyLookup{done: make(chan struct{})}
+	inflight[kid] = l
+	cacheMu.Unlock()
+
+	l.key, l.err = fetchKey(ctx, kid)
 
 	cacheMu.Lock()
-	cache[kid] = key
+	if l.err == nil {
+		cache[kid] = l.key
+	}
+	delete(inflight, kid)
 	cacheMu.Unlock()
-	return key, nil
+	close(l.done)
+	return l.key, l.err
 }
 
 // jwkToECDSA reconstructs a Go *ecdsa.PublicKey from the JWK's raw x/y
