@@ -347,6 +347,9 @@ What it shows:
 - **The account definition matters as much as the rules.** The dataset has no account ID. Using
   `card1` alone gives 1.1x random; card + billing address + the card's first-use day gives 2.0x
   ([decision 53](docs/decisions.md)).
+- **The thresholds aren't the bottleneck.** 840 settings were tuned on the first 4 months and
+  judged on the last 2: the best gained 0.002 F1 and no precision, so the hand-set numbers stay
+  ([sweep](docs/results/ieee-cis-thresholds.md), decision 61).
 - **Real volume found two bugs** that demo data never could: a missing index (58 ms → 1 ms per
   score, decision 54) and a rounding error that missed amounts of exactly 3x (decision 55).
 
