@@ -11,7 +11,6 @@ import (
 	"os"       // lets us read environment variables
 	"time"     // lets us express the retry backoff delay
 
-	"github.com/go-chi/chi/v5" // our HTTP router (matches routes to handlers, enforces verbs)
 	"github.com/joho/godotenv" // loads variables from a .env file into the environment
 
 	// Our own packages, referenced by their full module path
@@ -21,30 +20,38 @@ import (
 	kafkaproducer "ledgersignal/ingestion/internal/kafka"
 	"ledgersignal/ingestion/internal/outbox"
 	"ledgersignal/ingestion/internal/plaidclient"
-	"ledgersignal/ingestion/internal/ratelimit"
 	"ledgersignal/ingestion/internal/storage"
 	"ledgersignal/ingestion/internal/worker"
 	"ledgersignal/ingestion/migrations"
 )
 
-// How many goroutines process background sync jobs concurrently, how many
-// jobs can queue up before Enqueue starts blocking, and the retry behavior
-// for jobs that fail. Small, deliberately conservative numbers for now —
-// easy to tune once there's real load to measure.
+// How many goroutines process background sync jobs, how many jobs can wait,
+// and the retry behavior for jobs that fail. The queue holds at most one
+// waiting job per item (decision 63), so its size is roughly how many
+// different items can be waiting at once; when it's full the webhook handler
+// answers 429 and Plaid retries.
 const (
 	syncWorkerCount = 3
-	syncQueueSize   = 10
+	syncQueueSize   = 1000
 	syncMaxAttempts = 3               // total tries per job, including the first
 	syncBaseDelay   = 2 * time.Second // doubles each retry: 2s, 4s, ...
-
-	// Protects the webhook endpoint (see docs/caveats.md — its signature
-	// isn't verified yet) from a burst of fake deliveries filling the
-	// worker pool's queue and blocking HandleWebhook itself. Generous
-	// enough that real Plaid webhook bursts are never affected: 10 allowed
-	// immediately, refilling at 2 more per second after that.
-	webhookRateLimitBurst     = 10
-	webhookRateLimitPerSecond = 2
 )
+
+// newHTTPServer sets the timeouts Go's http.ListenAndServe leaves at zero
+// (none). Without them a client that never finishes sending its headers or
+// body holds a connection open for ever; the webhook drill held 200 open for
+// 30 seconds without one being closed (decision 63).
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		// Long enough for the dev endpoints, which wait on Plaid (30 s timeout).
+		WriteTimeout: 45 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+}
 
 func main() {
 	// godotenv.Load() reads the .env file in the current directory and sets each
@@ -64,6 +71,12 @@ func main() {
 
 	// Build our Plaid client once, using credentials read from the environment.
 	plaidClient := plaidclient.NewClient(os.Getenv("PLAID_CLIENT_ID"), os.Getenv("PLAID_SECRET"))
+	// PLAID_API_URL is for drills only: it points the service at a fake Plaid
+	// (cmd/webhook-drill), so webhooks can be signed with a key the drill holds.
+	if u := os.Getenv("PLAID_API_URL"); u != "" {
+		log.Println("PLAID_API_URL set: talking to " + u + " instead of Plaid")
+		plaidclient.UseServer(plaidClient, u)
+	}
 
 	// Build our Postgres connection pool once. context.Background() is the base,
 	// "no special conditions" context — used here because this isn't part of
@@ -111,42 +124,12 @@ func main() {
 	// Bundle every dependency into one Server, which every handler method will use.
 	srv := api.NewServer(plaidClient, db, pool, auditLogger)
 
-	// Create a new chi router — this is what matches an incoming request's
-	// method + path to the correct handler function.
-	r := chi.NewRouter()
-
-	// Each line registers one route: HTTP method, URL path, and which Server method
-	// should handle it. `srv.HandleCreateLinkToken` (no parentheses) passes the method
-	// itself as a value, to be called later by chi whenever a matching request arrives —
-	// we're not calling it right now, just pointing at it.
-	r.Post("/link/token", srv.HandleCreateLinkToken)
-	r.Post("/link/exchange", srv.HandleExchangePublicToken)
-	r.Post("/dev/sandbox-link", srv.HandleSandboxLink)
-	r.Post("/dev/sandbox-link/custom", srv.HandleCustomSandboxLink)
-	r.Post("/dev/sync-transactions", srv.HandleSyncTransactions)
-	// r.With(...) scopes the rate limiter to just this one route — every
-	// other handler is untouched, since none of them are reachable by
-	// anyone but you. The rejection hook records a burst of throttled
-	// requests to the same audit trail as accepted/rejected webhooks — a
-	// flood of 429s is exactly the kind of thing worth being able to find
-	// later, not just something that disappears once the burst is over.
-	webhookLimiter := ratelimit.NewBucket(webhookRateLimitBurst, webhookRateLimitPerSecond)
-	rateLimitMiddleware := ratelimit.Middleware(webhookLimiter, func(req *http.Request) {
-		auditLogger.Log(req.Context(), "webhook_rate_limited", "", map[string]any{
-			"remote_addr": req.RemoteAddr,
-		})
-	})
-	r.With(rateLimitMiddleware).Post("/webhooks/plaid", srv.HandleWebhook)
-	r.Post("/dev/set-webhook", srv.HandleSetWebhook)
-	r.Post("/dev/fire-webhook", srv.HandleFireWebhook)
-
 	// PORT is optional (default 8080), so a second copy can run next to the
 	// usual one, e.g. for a failure drill.
 	addr := ":" + cmp.Or(os.Getenv("PORT"), "8080")
 	log.Println("listening on " + addr)
-	// http.ListenAndServe starts the actual web server, using our router `r`
-	// to handle every request. This call blocks forever (the program just
-	// sits here serving requests) unless something goes wrong, in which case
-	// log.Fatal prints the error and exits.
-	log.Fatal(http.ListenAndServe(addr, r))
+	// ListenAndServe starts the web server, with srv.Routes() matching each
+	// request to its handler. It blocks for as long as the program serves
+	// requests; if it ever returns, log.Fatal prints the error and exits.
+	log.Fatal(newHTTPServer(addr, srv.Routes()).ListenAndServe())
 }

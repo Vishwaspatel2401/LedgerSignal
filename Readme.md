@@ -185,15 +185,17 @@ curl -XPOST "localhost:8080/dev/sync-transactions?item_id=<id from above>"
 | --- | --- | --- |
 | POST | `/link/token` | Create a Plaid Link token for the frontend flow |
 | POST | `/link/exchange` | Exchange a public token, encrypt and store the access token |
-| POST | `/webhooks/plaid` | Plaid webhook receiver, signature verified and rate limited |
+| POST | `/webhooks/plaid` | Plaid webhook receiver: signature verified, body capped at 64 KiB |
 | POST | `/dev/sandbox-link` | Link the built-in `user_good` Sandbox item |
 | POST | `/dev/sandbox-link/custom` | Link a Sandbox item seeded with caller-supplied transactions |
 | POST | `/dev/sync-transactions` | Pull, normalize and store an item's transactions, and queue their events |
 | POST | `/dev/set-webhook` | Point an item's webhook at a local tunnel |
 | POST | `/dev/fire-webhook` | Trigger a Sandbox webhook delivery |
 
-Only `/webhooks/plaid` is rate limited, with a burst of 10 refilling at 2 per second.
-Rejections are written to `audit_log`.
+Each webhook reply tells Plaid what to do next: 200 received, 401 forged, 413 too big (both
+final), 503 when the signing key can't be checked right now and 429 with `Retry-After` when the
+sync queue is full (both retried by Plaid). Rejections are written to `audit_log`, summarized
+past 10 a minute ([decision 63](docs/decisions.md)).
 
 ### Intelligence service, port 8000
 
@@ -447,7 +449,7 @@ Exposes the same read queries to any MCP client. Registered in `.mcp.json`.
 - Bank credentials are never stored. Plaid Link handles auth and only the access token is kept.
 - Access tokens are AES-GCM encrypted before hitting Postgres. The Python ORM has no column mapping for the encrypted token, so it cannot leak a field it was never told about.
 - Plaid webhook signatures are verified against Plaid's published key, cached by key ID, rejected past 5 minutes, with `request_body_sha256` checked against the actual body. Tests prove both accept and reject paths.
-- The webhook route is rate limited ahead of signature checking, so a burst is dropped before it reaches the worker queue.
+- The webhook endpoint holds up under attack, measured by a drill against the real service ([results](docs/results/webhook-drill.md)): request bodies are capped, slow clients are timed out, forgeries can't use up a shared limit that genuine webhooks need, and lookups of unknown signing keys are limited and shared.
 - Security-relevant events are written to a queryable `audit_log` table.
 
 ## Testing
@@ -456,8 +458,9 @@ Exposes the same read queries to any MCP client. Registered in `.mcp.json`.
 cd ingestion && go test ./...
 ```
 
-Covers AES-GCM round-trip and tamper detection, worker retry and backoff, webhook signature
-accept and reject, storage, the Plaid client, the Kafka producer, and the outbox relay: order
+Covers AES-GCM round-trip and tamper detection, worker retry and backoff, one sync per item at
+a time, webhook signature accept and reject, the webhook endpoint's limits (body size, key
+lookups, retryable replies, audit summaries), storage, the Plaid client, the Kafka producer, and the outbox relay: order
 kept across batches, a failed publish marks nothing, an unconfirmed publish is sent again,
 rows queued mid-publish aren't marked, a second relay waits for the lock, and pruning never
 touches unpublished rows.
@@ -529,6 +532,20 @@ re-scores without keeping a summary of out-of-date reasons.
 | Claude hangs | Scores saved in 0.9s; breaker opened after 10 requests; 50 summaries waiting |
 | Claude back | Backlog drained 4s later, 50 requests, breaker closed |
 | Same hang, old code | 0 of 50 scored in 90s while `/health` said ok; one message per 2 minutes |
+
+**Webhook drill** (`go run ./cmd/webhook-drill`: the real service against a fake Plaid whose
+signing key the drill holds; [full results](docs/results/webhook-drill.md)):
+
+| Attack or load | Before | After |
+| --- | --- | --- |
+| Five 100 MB bodies | memory 18 → 804 MB | 413, memory 21 MB |
+| 200 clients that never finish their headers | all open after 30 s | all closed at 5 s |
+| Forgeries at 50/s, genuine webhooks at 1/s | 13 of 20 genuine refused (429) | 20 of 20 accepted |
+| Audit rows written during that flood | 1,019 | 30 |
+| Forgeries naming a new key ID each time | 49 calls to Plaid | 6 |
+| 60 genuine webhooks at once | 50 refused | 60 accepted, none slower than 21 ms |
+| 20 duplicate webhooks for one item | 21 Plaid sync calls | 2 |
+| Plaid's key endpoint down | 401, which Plaid never retries: webhook lost | 503, retried and synced |
 
 The Kafka and Postgres tests need `docker compose up -d`. Without it they're skipped locally;
 in CI they fail instead.

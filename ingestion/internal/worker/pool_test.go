@@ -97,3 +97,125 @@ func TestPoolGivesUpAfterMaxAttempts(t *testing.T) {
 	waitForCalls(t, calls, 3, time.Second)
 	assertNoMoreCalls(t, calls, 100*time.Millisecond)
 }
+
+// blockingHandler records which items started and holds every job until
+// release is closed, so a test can fill the pool and look at its queue.
+func blockingHandler() (HandlerFunc, <-chan string, chan struct{}) {
+	started := make(chan string, 100)
+	release := make(chan struct{})
+	return func(ctx context.Context, job Job) error {
+		started <- job.ItemID
+		<-release
+		return nil
+	}, started, release
+}
+
+func expectStart(t *testing.T, started <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-started:
+		if got != want {
+			t.Fatalf("started %q, want %q", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("%q never started", want)
+	}
+}
+
+// Duplicate webhooks for an item that's already waiting add nothing: the
+// waiting sync will fetch everything when it starts.
+func TestEnqueueDropsADuplicateOfAWaitingJob(t *testing.T) {
+	handler, started, release := blockingHandler()
+	pool := NewPool(1, 10, 1, time.Millisecond, handler)
+	pool.Enqueue(Job{ItemID: "busy"})
+	expectStart(t, started, "busy") // the only worker is now taken
+
+	results := []bool{}
+	for i := 0; i < 5; i++ {
+		queued, err := pool.Enqueue(Job{ItemID: "item-1"})
+		if err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+		results = append(results, queued)
+	}
+	if results[0] != true || results[1] || results[2] || results[3] || results[4] {
+		t.Fatalf("want only the first queued, got %v", results)
+	}
+	close(release)
+	expectStart(t, started, "item-1")
+	select {
+	case id := <-started:
+		t.Fatalf("a duplicate ran: %q", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// A webhook for an item whose sync is already running gets one more job:
+// the running sync may have fetched before the new data arrived.
+func TestEnqueueQueuesOnceMoreWhileTheItemIsRunning(t *testing.T) {
+	handler, started, release := blockingHandler()
+	pool := NewPool(1, 10, 1, time.Millisecond, handler)
+	pool.Enqueue(Job{ItemID: "item-1"})
+	expectStart(t, started, "item-1")
+
+	first, _ := pool.Enqueue(Job{ItemID: "item-1"})
+	second, _ := pool.Enqueue(Job{ItemID: "item-1"})
+	if !first || second {
+		t.Fatalf("want one more job queued, got %v then %v", first, second)
+	}
+	close(release)
+	expectStart(t, started, "item-1")
+}
+
+// A full queue refuses straight away instead of blocking the webhook handler.
+func TestEnqueueNeverBlocksWhenTheQueueIsFull(t *testing.T) {
+	handler, started, release := blockingHandler()
+	defer close(release)
+	pool := NewPool(1, 1, 1, time.Millisecond, handler)
+	pool.Enqueue(Job{ItemID: "a"})
+	expectStart(t, started, "a")
+	if queued, err := pool.Enqueue(Job{ItemID: "b"}); !queued || err != nil {
+		t.Fatalf("b should fill the one free slot, got %v, %v", queued, err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := pool.Enqueue(Job{ItemID: "c"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("want ErrQueueFull, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Enqueue blocked on a full queue")
+	}
+}
+
+// Idle workers must not pick up a second sync of an item that's already
+// syncing: the two would race on the cursor and one would fetch again. The
+// drill's 20 duplicate webhooks for one item made 9 calls to Plaid this way.
+func TestNoTwoJobsForOneItemRunAtOnce(t *testing.T) {
+	handler, started, release := blockingHandler()
+	pool := NewPool(3, 10, 1, time.Millisecond, handler)
+	pool.Enqueue(Job{ItemID: "item-1"})
+	expectStart(t, started, "item-1")
+
+	for i := 0; i < 5; i++ {
+		pool.Enqueue(Job{ItemID: "item-1"})
+	}
+	select {
+	case id := <-started:
+		t.Fatalf("a second job for %q started while the first was running", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	expectStart(t, started, "item-1") // exactly one follow-up
+	select {
+	case id := <-started:
+		t.Fatalf("more than one follow-up ran: %q", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

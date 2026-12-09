@@ -7,9 +7,16 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
 	"time"
 )
+
+// ErrQueueFull means the job wasn't queued because the queue is full. The
+// caller should ask whoever sent the work to try again later; Enqueue never
+// waits for room.
+var ErrQueueFull = errors.New("sync queue is full")
 
 // Job is one unit of background work. Right now it only needs to carry an
 // item_id, since that's all our sync logic needs to know which account to
@@ -33,20 +40,31 @@ type Pool struct {
 	handler     HandlerFunc   // what to do with each job
 	maxAttempts int           // total tries per job before giving up (includes the first try)
 	baseDelay   time.Duration // starting delay between retries; doubles each attempt
+
+	// Per-item state, so an item is never synced twice at once (decision 63).
+	// An item is in at most one of waiting and running; again only applies
+	// to a running item.
+	mu      sync.Mutex
+	waiting map[string]bool // a job is in the queue, not started yet
+	running map[string]bool // a worker is syncing it now
+	again   map[string]bool // running, and a webhook arrived since: sync once more after
 }
 
 // NewPool creates a pool and immediately starts `workerCount` goroutines running
 // in the background. `bufferSize` sets how many jobs can wait in the channel at
-// once before Enqueue starts blocking the caller. `maxAttempts` and `baseDelay`
+// once before Enqueue starts refusing new ones. `maxAttempts` and `baseDelay`
 // control retry behavior — see runWorker/processWithRetry below.
 func NewPool(workerCount, bufferSize, maxAttempts int, baseDelay time.Duration, handler HandlerFunc) *Pool {
 	p := &Pool{
 		// make(chan Job, bufferSize) creates a "buffered channel" — a thread-safe
-		// queue that can hold up to `bufferSize` jobs before Enqueue has to wait.
+		// queue that can hold up to `bufferSize` jobs.
 		jobs:        make(chan Job, bufferSize),
 		handler:     handler,
 		maxAttempts: maxAttempts,
 		baseDelay:   baseDelay,
+		waiting:     map[string]bool{},
+		running:     map[string]bool{},
+		again:       map[string]bool{},
 	}
 
 	// Start `workerCount` goroutines. The `go` keyword is what actually launches
@@ -69,7 +87,25 @@ func (p *Pool) runWorker(id int) {
 	// to exactly one worker, so work is naturally spread across whichever workers
 	// happen to be free, with no extra coordination code needed from us.
 	for job := range p.jobs {
-		p.processWithRetry(id, job)
+		p.mu.Lock()
+		delete(p.waiting, job.ItemID)
+		p.running[job.ItemID] = true
+		p.mu.Unlock()
+
+		for {
+			p.processWithRetry(id, job)
+			// A webhook that arrived while this sync ran may describe data it
+			// fetched too early to see, so run once more before letting go.
+			p.mu.Lock()
+			if p.again[job.ItemID] {
+				delete(p.again, job.ItemID)
+				p.mu.Unlock()
+				continue
+			}
+			delete(p.running, job.ItemID)
+			p.mu.Unlock()
+			break
+		}
 	}
 }
 
@@ -114,10 +150,37 @@ func (p *Pool) processWithRetry(id int, job Job) {
 		id, job.ItemID, p.maxAttempts, err)
 }
 
-// Enqueue adds a Job to the queue for some worker to pick up.
-// `p.jobs <- job` is channel "send" syntax — it places `job` onto the channel.
-// If the channel's buffer is already full, this line blocks (waits) until a
-// worker frees up space, rather than growing memory without limit.
-func (p *Pool) Enqueue(job Job) {
-	p.jobs <- job
+// Enqueue adds a Job for some worker to pick up, and reports whether that
+// made a sync happen that otherwise wouldn't. Its rules keep the webhook
+// handler fast and Plaid calls down (decision 63):
+//
+//   - One sync of an item at a time. If the item is syncing now, no second
+//     job starts; instead it's marked to sync once more when this one ends,
+//     because the running sync may have fetched before the new data arrived.
+//   - At most one sync waiting per item. A job for an item already queued, or
+//     already marked to run again, adds nothing: that sync will fetch
+//     everything new when it starts.
+//   - It never blocks. If the queue is full it returns ErrQueueFull straight
+//     away, so the handler can ask Plaid to retry instead of making it wait
+//     past its 10-second limit.
+func (p *Pool) Enqueue(job Job) (queued bool, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case p.waiting[job.ItemID], p.again[job.ItemID]:
+		return false, nil
+	case p.running[job.ItemID]:
+		p.again[job.ItemID] = true
+		return true, nil
+	}
+	// A non-blocking send: the select takes the default branch when the
+	// channel's buffer is full. Holding mu while sending means a worker can't
+	// look at `waiting` for this job before it has been set.
+	select {
+	case p.jobs <- job:
+		p.waiting[job.ItemID] = true
+		return true, nil
+	default:
+		return false, ErrQueueFull
+	}
 }

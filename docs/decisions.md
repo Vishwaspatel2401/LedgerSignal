@@ -26,7 +26,7 @@ group them by area, so they aren't always in numeric order.
 | 6 | Postgres is the source of truth; the event is a trigger | Data |
 | 7 | Idempotent upserts keyed on `plaid_transaction_id` | Data |
 | 8 | Encrypt Plaid access tokens in the application | Security |
-| 9 | Rate limit the webhook before verifying its signature | Security |
+| 9 | Rate limit the webhook before verifying its signature (replaced by 63) | Security |
 | 10 | Webhook work goes through an in-memory worker pool | Ingestion |
 | 11 | Rule-based risk engine, relative to each account's history | Risk |
 | 12 | Claude enrichment is best-effort and never blocks scoring | Risk |
@@ -80,6 +80,7 @@ group them by area, so they aren't always in numeric order.
 | 60 | Compare an amount with its own category, fall back to its direction, and need 5 earlier | Risk |
 | 61 | Keep the hand-set thresholds: a sweep of 840 settings found nothing better | Risk |
 | 62 | A sync saves its cursor only if no other sync of the item moved it first | Reliability |
+| 63 | Webhook limits: bounded body, server timeouts, no shared rate limit, retryable outages, one sync per item | Reliability |
 
 ---
 
@@ -258,6 +259,9 @@ cheaply before it costs anything or reaches the worker queue.
 **Revisit when:** running more than one instance (move the limit to a shared store or the load
 balancer), or if real Plaid traffic gets rejected.
 
+**Replaced by decision 63.** The webhook drill showed a flood of forgeries using up the tokens, so
+13 of 20 genuine webhooks were refused, and a burst of 60 genuine ones had 50 refused.
+
 ---
 
 ## Ingestion and risk
@@ -276,6 +280,9 @@ next webhook or a manual sync recovers the data (the sync cursor makes that safe
 records that a job was lost.
 
 **Revisit when:** lost jobs matter. A durable queue (a jobs table, or a Kafka topic) would fix it.
+
+Decision 63 changed how jobs are queued (never blocking, one sync per item at a time), but the
+queue is still in memory, so this trade-off stands.
 
 ### 11. Rule-based risk engine, relative to each account's history
 
@@ -1368,4 +1375,60 @@ Postgres, so it holds with several ingestion instances too.
 
 **Revisit when:** syncs move off this worker pool (to a queue keyed by item, for example), where one
 consumer per item would make the race impossible rather than detected.
+
+### 63. Webhook limits: bounded body, server timeouts, no shared rate limit, retryable outages, one sync per item
+
+**Decision:** A drill against the real service (`cmd/webhook-drill`, results in
+[results/webhook-drill.md](results/webhook-drill.md)) found six ways the webhook endpoint failed
+under attack or load. The changes, each with a test that failed first:
+
+1. **Bodies are capped at 64 KiB** (`http.MaxBytesReader`), answered 413 before any signature check.
+   Five 100 MB bodies took the service from 18 MB to 804 MB; now its peak is 21 MB.
+2. **The HTTP server has timeouts**: 5 s for headers, 15 s for the whole request, 45 s to write,
+   60 s idle. `http.ListenAndServe` has none, and 200 clients that never finished their headers
+   were all still connected after 30 s; now all are closed at 5 s.
+3. **No shared rate limit in front of the route** (replaces decision 9). Forgeries used up its tokens:
+   at 50 a second, 13 of 20 genuine webhooks got 429, and 10 slow clients alone used up the burst.
+   Forgeries are now refused by the signature check, which is cheap once the body is capped.
+   What it can't make cheap is looking up a key ID we haven't cached, which is a call to Plaid,
+   so only those lookups are limited (5, then 1 every 10 s): 49 calls to Plaid became 6.
+   Concurrent lookups of the same key ID share one call, so a burst of genuine webhooks after a
+   restart doesn't use up that limit.
+4. **"Couldn't check" isn't "forged".** If the key lookup fails for any reason other than Plaid
+   saying the key ID is invalid, the reply is 503, not 401. Plaid never retries a 401, so a
+   genuine webhook that arrived during a key-endpoint outage was lost; now Plaid retries it.
+5. **Rejections are summarized in the audit log**: the first 10 a minute in full, the rest as one
+   count. Every forged request had cost an INSERT (1,019 rows in 20 s); now 30.
+6. **The worker queue never blocks, and syncs one item at a time.** `Enqueue` returns at once, and
+   a full queue is answered 429 with `Retry-After: 10`, which Plaid honours, instead of the handler
+   waiting for room past Plaid's 10-second limit. An item already syncing isn't synced again at
+   the same time; it's marked to sync once more when the current one ends. A duplicate of a waiting
+   job adds nothing. 20 duplicate webhooks for one item made 21 calls to Plaid; now 2. The queue
+   grew from 10 to 1,000 jobs: with one job per item it's about how many items can wait at once.
+
+**Why:** Plaid's docs set the rules: answer within 10 seconds, expect duplicates, and know that
+401 and 413 are final while 5xx and 429 are retried. Each change makes our reply match what's true:
+forged (401), too big (413), can't check now or no room now (503, 429: try again), received (200).
+Removing the limiter is the counter-intuitive one. It was added (decision 9) before signatures
+were verified, when it was the only defence. Once verification existed, a shared limit just let a
+forger decide which genuine webhooks got refused.
+
+**Trade-off:**
+- A forgery flood now costs a signature check per request (an ECDSA verify) instead
+  of a token check. In the drill, 1,000 forgeries in 20 s didn't stop any of the 20 genuine webhooks,
+  but at much higher rates it's CPU; the answer there is in front of the service:
+  Plaid publishes the four IP addresses webhooks come from, which a load balancer can allow-list.
+  Not done here, because in development webhooks arrive through ngrok.
+- During a lookup flood, a genuine webhook signed with a newly rotated key can get 503 until the
+  limit refills. Plaid retries it; keys rotate rarely.
+- A replay of a genuine webhook within 5 minutes is still accepted, as Plaid's docs recommend. It
+  only triggers a sync, which is idempotent (decision 62).
+- The per-item state, the lookup limit and the summary counts are per process. With several
+  instances, an item could sync on two at once; the cursor check (decision 62) keeps the data right.
+- Jobs are still in memory (decision 10): a crash loses the queue, and Plaid won't resend because
+  it got 200.
+
+**Revisit when:** running several instances, or when a lost job matters. A sync-requests table
+(one row per item, upserted by the webhook, claimed with `FOR UPDATE SKIP LOCKED`) would make the
+queue durable and give one-sync-per-item across instances.
 

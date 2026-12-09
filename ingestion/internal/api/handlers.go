@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"ledgersignal/ingestion/internal/crypto"
 	"ledgersignal/ingestion/internal/events"
 	"ledgersignal/ingestion/internal/plaidclient"
+	"ledgersignal/ingestion/internal/ratelimit"
 	"ledgersignal/ingestion/internal/storage"
 	"ledgersignal/ingestion/internal/webhookverify"
 	"ledgersignal/ingestion/internal/worker"
@@ -37,7 +39,26 @@ type Server struct {
 	Audit *audit.Logger    // persistent log of security-relevant events
 	// No Kafka producer: handlers never publish. A sync writes its events to
 	// the outbox table, and the outbox relay publishes them (decision 45).
+
+	keyLookups *ratelimit.Bucket // limits calls to Plaid for key IDs not yet cached
+	rejections *rejectionAudit   // audit rows for rejected webhooks, summarized in a flood
 }
+
+// Limits on the webhook endpoint (decision 63).
+const (
+	// A Plaid webhook body is well under 1 KB. Anything bigger is refused
+	// before it's read, so a few huge requests can't use up memory.
+	maxWebhookBody = 64 << 10
+
+	// Looking up a key ID we haven't cached means a call to Plaid, so a
+	// forger naming a new key ID each time could make us call Plaid once per
+	// request. Plaid rotates keys rarely: 5 lookups, then 1 every 10 seconds.
+	keyLookupBurst     = 5
+	keyLookupPerSecond = 0.1
+
+	// Sent with a 429 when the sync queue is full; Plaid honours Retry-After.
+	queueFullRetryAfter = "10"
+)
 
 // NewServer is a "constructor" — a function whose only job is building a Server
 // with its dependencies already filled in, so callers never build one by hand.
@@ -46,15 +67,36 @@ func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, pool *worker.Pool
 	// returning a pointer. We return a pointer so every handler method below shares
 	// the exact same Server instance (and therefore the same DB pool/Plaid client),
 	// rather than each accidentally getting its own separate copy.
-	return &Server{Plaid: plaidClient, DB: db, Pool: pool, Audit: auditLogger}
+	s := &Server{Plaid: plaidClient, DB: db, Pool: pool, Audit: auditLogger}
+	s.keyLookups = ratelimit.NewBucket(keyLookupBurst, keyLookupPerSecond)
+	s.rejections = newRejectionAudit(auditLogger.Log)
+	return s
 }
 
 // fetchWebhookVerificationKey adapts plaidclient.GetWebhookVerificationKey
 // (which needs s.Plaid) to webhookverify.KeyFetcher's plain function shape —
 // this method value (s.fetchWebhookVerificationKey, no parentheses) is what
 // gets passed into webhookverify.Verify below.
+//
+// Only key IDs missing from webhookverify's cache get here, so this is where
+// lookups are limited. It also decides what a failure means: Plaid saying
+// the key ID is invalid means the webhook is forged (401), but anything else
+// (Plaid down, a timeout, too many lookups) means we couldn't check, and
+// wrapping ErrKeyUnavailable makes the handler answer with a status Plaid
+// retries.
 func (s *Server) fetchWebhookVerificationKey(ctx context.Context, keyID string) (plaid.JWKPublicKey, error) {
-	return plaidclient.GetWebhookVerificationKey(ctx, s.Plaid, keyID)
+	if !s.keyLookups.Allow() {
+		return plaid.JWKPublicKey{}, fmt.Errorf("%w: too many lookups of new key IDs", webhookverify.ErrKeyUnavailable)
+	}
+	key, err := plaidclient.GetWebhookVerificationKey(ctx, s.Plaid, keyID)
+	if err == nil {
+		return key, nil
+	}
+	if plaidErr, convErr := plaid.ToPlaidError(err); convErr == nil &&
+		(plaidErr.ErrorType == plaid.PLAIDERRORTYPE_INVALID_INPUT || plaidErr.ErrorType == plaid.PLAIDERRORTYPE_INVALID_REQUEST) {
+		return plaid.JWKPublicKey{}, err // Plaid says this isn't one of its keys
+	}
+	return plaid.JWKPublicKey{}, fmt.Errorf("%w: %v", webhookverify.ErrKeyUnavailable, err)
 }
 
 // buildTransactionEvent turns one raw Plaid transaction into the
@@ -306,25 +348,34 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	// Read the raw bytes ourselves, rather than json.NewDecoder(r.Body)
 	// straight away — webhookverify.Verify needs the exact raw body to hash
-	// and compare against the verification JWT's own claim, which a decoder
-	// that's already consumed and parsed the stream can't hand back.
-	rawBody, err := io.ReadAll(r.Body)
+	// and compare against the verification JWT's own claim. MaxBytesReader
+	// stops reading at maxWebhookBody, so an oversized body costs 64 KiB,
+	// not whatever the sender chose.
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
 	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "webhook body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "failed to read request body", http.StatusBadRequest)
 		return
 	}
 
 	if err := webhookverify.Verify(r.Context(), s.fetchWebhookVerificationKey, r.Header.Get("Plaid-Verification"), rawBody); err != nil {
-		// Logged, not returned to the caller — telling a forger exactly
-		// which check failed would just help them craft a better forgery.
-		// The audit record gets the full reason though: unlike the HTTP
-		// response, this is for US to investigate later, not for whoever
-		// sent the request.
-		log.Printf("rejected webhook: %v", err)
-		s.Audit.Log(r.Context(), "webhook_rejected", "", map[string]any{
-			"reason":      err.Error(),
-			"remote_addr": r.RemoteAddr,
-		})
+		// The reason is logged and audited, not returned to the caller —
+		// telling a forger exactly which check failed would just help them
+		// craft a better forgery. In a flood, only the first few per minute
+		// are written in full (see rejectionAudit).
+		if s.rejections.log(r.Context(), map[string]any{"reason": err.Error(), "remote_addr": r.RemoteAddr}) {
+			log.Printf("rejected webhook: %v", err)
+		}
+		if errors.Is(err, webhookverify.ErrKeyUnavailable) {
+			// We couldn't check, which isn't the same as forged. Plaid
+			// retries a 503 (from 30 seconds later); it never retries a 401.
+			http.Error(w, "webhook verification unavailable, retry later", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "webhook verification failed", http.StatusUnauthorized)
 		return
 	}
@@ -343,24 +394,40 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.Audit.Log(r.Context(), "webhook_accepted", payload.ItemID, map[string]any{
-		"webhook_type": payload.WebhookType,
-		"webhook_code": payload.WebhookCode,
-	})
-
 	// Plaid sends many different webhook_type/webhook_code combinations (item
 	// errors, auth events, etc.) — for now we only act on the one that means
 	// "new transaction data is ready to sync." Everything else is acknowledged
 	// with a 200 and otherwise ignored; we're not handling those cases yet.
+	sync := "not_needed"
 	if payload.WebhookType == "TRANSACTIONS" && payload.WebhookCode == "SYNC_UPDATES_AVAILABLE" {
-		// Enqueue returns almost immediately (it just places the job on a
-		// channel) — the actual Plaid API call and database writes happen
-		// later, on a worker goroutine, well after this function has returned.
-		s.Pool.Enqueue(worker.Job{ItemID: payload.ItemID})
+		// Enqueue never waits: it queues the job, finds one for this item
+		// already waiting, or reports the queue full.
+		queued, err := s.Pool.Enqueue(worker.Job{ItemID: payload.ItemID})
+		switch {
+		case errors.Is(err, worker.ErrQueueFull):
+			sync = "queue_full"
+		case queued:
+			sync = "queued"
+		default:
+			sync = "already_queued"
+		}
 	}
 
-	// Respond 200 regardless of webhook_type/webhook_code — this just tells
-	// Plaid "delivery received," not "processing finished."
+	s.Audit.Log(r.Context(), "webhook_accepted", payload.ItemID, map[string]any{
+		"webhook_type": payload.WebhookType,
+		"webhook_code": payload.WebhookCode,
+		"sync":         sync,
+	})
+
+	if sync == "queue_full" {
+		// Genuine, but there's no room to remember it. Plaid retries a 429,
+		// after Retry-After seconds, instead of us holding the request open.
+		w.Header().Set("Retry-After", queueFullRetryAfter)
+		http.Error(w, "sync queue full, retry later", http.StatusTooManyRequests)
+		return
+	}
+
+	// 200 tells Plaid "delivery received," not "processing finished."
 	w.WriteHeader(http.StatusOK)
 }
 

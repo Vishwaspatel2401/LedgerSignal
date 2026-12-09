@@ -45,6 +45,13 @@ func NewClient(clientID, secret string) *plaid.APIClient {
 	return plaid.NewAPIClient(configuration)
 }
 
+// UseServer points the client at baseURL instead of Plaid. Only for drills
+// that run the real service against a fake Plaid (cmd/webhook-drill sets
+// PLAID_API_URL); never set in normal use.
+func UseServer(client *plaid.APIClient, baseURL string) {
+	client.GetConfig().Servers = plaid.ServerConfigurations{{URL: baseURL}}
+}
+
 // CreateLinkToken asks Plaid for a link_token — the token a frontend uses to open
 // Plaid Link and start a bank-connection flow.
 func CreateLinkToken(ctx context.Context, client *plaid.APIClient) (string, error) {
