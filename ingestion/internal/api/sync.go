@@ -19,6 +19,15 @@ import (
 // worker pool retry later with backoff instead of looping forever.
 const maxSyncRestarts = 3
 
+// maxCursorRaces caps how many times one sync starts over because another
+// sync of the same item committed first. Each start-over only fetches what
+// the winner didn't already store, so losing more than once is rare.
+const maxCursorRaces = 3
+
+// errCursorMoved means another sync of the same item committed while this
+// one was fetching, so this sync's changes may be older than what's stored.
+var errCursorMoved = errors.New("another sync of this item committed first")
+
 // SyncResult counts what one sync changed.
 type SyncResult struct {
 	Added    int `json:"added"`
@@ -44,8 +53,9 @@ type pageFetcher func(ctx context.Context, cursor string) (plaidclient.SyncPage,
 // Plaid:
 //
 //  1. Fetch every page of changes since the saved cursor.
-//  2. In one database transaction: apply the changes, queue one outbox event
-//     per change, and save the new cursor.
+//  2. In one database transaction: save the new cursor (only if no other
+//     sync of this item moved it meanwhile, otherwise start again from step
+//     1), apply the changes and queue one outbox event per change.
 //
 // It never talks to Kafka. The outbox relay publishes the queued events
 // separately (internal/outbox), so a Kafka outage can't fail a sync, and the
@@ -58,28 +68,36 @@ func SyncItemTransactions(ctx context.Context, plaidClient *plaid.APIClient, db 
 	if err != nil {
 		return SyncResult{}, err
 	}
-	cursor, err := storage.GetSyncCursor(ctx, db, itemID)
-	if err != nil {
-		return SyncResult{}, err
-	}
-
 	fetch := func(ctx context.Context, cursor string) (plaidclient.SyncPage, error) {
 		return plaidclient.SyncTransactionsPage(ctx, plaidClient, accessToken, cursor)
 	}
-	changes, err := fetchAllChanges(ctx, fetch, cursor)
-	if err != nil {
-		return SyncResult{}, err
-	}
 
-	if err := applyChanges(ctx, db, itemID, changes); err != nil {
-		return SyncResult{}, err
+	// Two webhooks for one item can run two syncs at once. If another sync
+	// commits while this one is fetching, this one's changes may be older
+	// than what's now stored, so it throws them away and starts again from
+	// the cursor the other sync saved (decision 62).
+	for race := 1; ; race++ {
+		cursor, err := storage.GetSyncCursor(ctx, db, itemID)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		changes, err := fetchAllChanges(ctx, fetch, cursor)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		err = applyChanges(ctx, db, itemID, cursor, changes)
+		if errors.Is(err, errCursorMoved) && race < maxCursorRaces {
+			continue
+		}
+		if err != nil {
+			return SyncResult{}, err
+		}
+		return SyncResult{
+			Added:    len(changes.Added),
+			Modified: len(changes.Modified),
+			Removed:  len(changes.Removed),
+		}, nil
 	}
-
-	return SyncResult{
-		Added:    len(changes.Added),
-		Modified: len(changes.Modified),
-		Removed:  len(changes.Removed),
-	}, nil
 }
 
 // fetchAllChanges pages through every change after startCursor. If Plaid
@@ -123,13 +141,24 @@ func fetchPages(ctx context.Context, fetch pageFetcher, cursor string) (syncChan
 // removed in the same commit, so there's no moment where both count towards
 // a total. And because the outbox rows and the cursor are in the same commit,
 // the cursor can only move forward once every event is safely queued.
-func applyChanges(ctx context.Context, db *pgxpool.Pool, itemID string, changes syncChanges) error {
+func applyChanges(ctx context.Context, db *pgxpool.Pool, itemID, fromCursor string, changes syncChanges) error {
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	// Rollback does nothing once Commit has succeeded, so it's safe to defer.
 	defer tx.Rollback(ctx)
+
+	// Move the cursor first: it fails if another sync got there first, before
+	// anything is written, and it locks the item's row until commit, so two
+	// syncs of one item never apply changes at the same time.
+	moved, err := storage.AdvanceSyncCursor(ctx, tx, itemID, fromCursor, changes.NextCursor)
+	if err != nil {
+		return err
+	}
+	if !moved {
+		return errCursorMoved
+	}
 
 	// Added, then modified, then removed: a transaction that was added and
 	// then removed within the same sync must end up removed. The outbox rows
@@ -169,9 +198,6 @@ func applyChanges(ctx context.Context, db *pgxpool.Pool, itemID string, changes 
 		}
 	}
 
-	if err := storage.SaveSyncCursor(ctx, tx, itemID, changes.NextCursor); err != nil {
-		return err
-	}
 	return tx.Commit(ctx)
 }
 

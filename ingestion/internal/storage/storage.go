@@ -175,15 +175,25 @@ func GetSyncCursor(ctx context.Context, pool DBPool, itemID string) (string, err
 	return cursor, err
 }
 
-// SaveSyncCursor records where the next sync should start. Call it in the
-// same database transaction that stores that sync's changes and their outbox
-// rows, so the cursor can never move past a change that wasn't saved.
-func SaveSyncCursor(ctx context.Context, pool DBPool, itemID, cursor string) error {
-	_, err := pool.Exec(ctx,
-		"UPDATE items SET sync_cursor = $2 WHERE item_id = $1",
-		itemID, cursor,
+// AdvanceSyncCursor moves an item's cursor from `from` to `to`, but only if
+// it is still `from`: it reports false if another sync of the same item
+// committed first. Without that check a slow sync could commit after a newer
+// one and undo it, bringing back a removed pending transaction and moving
+// the cursor backwards (decision 62).
+//
+// Call it first in the database transaction that stores the sync's changes
+// and outbox rows. The UPDATE locks the item's row until that transaction
+// ends, so a second sync of the same item waits here, then finds the cursor
+// moved, before it has written anything.
+func AdvanceSyncCursor(ctx context.Context, pool DBPool, itemID, from, to string) (bool, error) {
+	tag, err := pool.Exec(ctx,
+		"UPDATE items SET sync_cursor = $3 WHERE item_id = $1 AND COALESCE(sync_cursor, '') = $2",
+		itemID, from, to,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // MarkTransactionRemoved soft-deletes a transaction Plaid listed in `removed`

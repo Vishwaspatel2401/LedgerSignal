@@ -61,6 +61,14 @@ const (
 type reply struct {
 	status int
 	body   string
+	gate   <-chan struct{} // if set, the answer waits until this is closed
+}
+
+// after makes this reply wait until gate is closed: a slow Plaid answer, so a
+// test can decide which of two overlapping syncs commits first.
+func (r reply) after(gate <-chan struct{}) reply {
+	r.gate = gate
+	return r
 }
 
 // tx is a transaction as the fake Plaid server describes it.
@@ -170,6 +178,17 @@ func (f *fakePlaid) on(cursor string, replies ...reply) {
 	f.script[cursor] = append(f.script[cursor], replies...)
 }
 
+// waitForRequests waits until n requests have arrived in total.
+func (f *fakePlaid) waitForRequests(n int) {
+	deadline := time.Now().Add(5 * time.Second)
+	for len(f.requested()) < n {
+		if time.Now().After(deadline) {
+			f.t.Fatalf("fake Plaid: waited for %d requests, got %v", n, f.requested())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func (f *fakePlaid) requested() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -222,6 +241,14 @@ func (f *fakePlaid) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.script[req.Cursor] = queue[1:]
 	}
 	f.mu.Unlock()
+
+	if next.gate != nil {
+		select {
+		case <-next.gate:
+		case <-time.After(5 * time.Second):
+			f.t.Errorf("fake Plaid: gated reply for cursor %q never released", req.Cursor)
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(next.status)
