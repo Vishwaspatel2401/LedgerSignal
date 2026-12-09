@@ -78,6 +78,7 @@ group them by area, so they aren't always in numeric order.
 | 58 | A commit refused by a rebalance is skipped, not fatal | Reliability |
 | 59 | Money in and money out each have their own amount baseline | Risk |
 | 60 | Compare an amount with its own category, fall back to its direction, and need 5 earlier | Risk |
+| 61 | Keep the hand-set thresholds: a sweep of 840 settings found nothing better | Risk |
 
 ---
 
@@ -1290,3 +1291,34 @@ than on Berka's 12 categories.
 **Revisit when:** new accounts matter: a population baseline (what's typical for this category
 across all accounts) could cover the first few transactions. Or when Plaid's detailed categories
 are used: then compare at the primary-category level.
+
+### 61. Keep the hand-set thresholds: a sweep of 840 settings found nothing better
+
+**Decision:** Keep 3x / 5x for amounts, 5 a day for velocity and a score of 20 to flag. They were
+picked by hand, so `intelligence/eval/sweep.py` tried every combination of amount 1.5–5x / 3–10x,
+velocity 2–10 a day and flag score 15–40 (840 settings) on IEEE-CIS, chosen on the first 120 days
+(410,601 transactions) and judged on the last ~2 months (179,939) that the choice never saw.
+[Full results](results/ieee-cis-thresholds.md).
+
+**Why:** It's a plateau. Across sensible settings F1 stays between 0.10 and 0.115, and precision
+between 6.7% and 7.2%: moving a threshold trades recall for flags along the same line, it doesn't
+find more fraud per flag. On the test months the best tuned setting (5x / 10x, 4 a day, score 25)
+scored F1 0.113 against today's 0.111, recall 29.0% vs 23.5% but 14.3% of transactions flagged vs
+11.2%, and precision was no better (7.0% vs 7.3%; with about 20,000 flags a gap that size is
+within the noise). The setting picked to be most precise on the tune months was no more precise
+than today's on the test months: what looked like a gain didn't carry over, which is the time split
+doing its job. The ceiling is what the rules can see, not the numbers.
+
+How: each transaction's features (exact amount ratio, same-day count, new category) are computed
+once by the same code that the cross-check proves matches the engine, then bucketed into a few
+hundred cells, so all 840 settings score in seconds. A test checks that cell scoring gives the same
+score as the rules for every setting at every threshold edge.
+
+**Trade-off:** Only one dataset, and its labels mark whole customers after a chargeback, so tuning
+on them partly tunes to that labelling. Point values (40/20/25/15) weren't swept. The sweep also
+showed the 5x "high" ratio changes nothing that's flagged: a medium amount alone already scores 20,
+the flag line, and HIGH needs 50, so 5x only decides MEDIUM vs HIGH.
+
+**Revisit when:** a new feature is added (a population baseline for new accounts, time of day,
+merchant): rerun the sweep, since new signal moves the plateau. Or when review capacity is the
+constraint: then choose by precision at a fixed flag rate, not by F1.

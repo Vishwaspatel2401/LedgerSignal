@@ -34,6 +34,31 @@ NEW_CATEGORY = "new_category"
 
 
 @dataclass(frozen=True)
+class Features:
+    """What the rules look at, worked out once per transaction. Thresholds
+    are applied afterwards (score_features), so the threshold sweep can try
+    hundreds of settings without walking the history again."""
+    # Amount / baseline average, exact; None when the amount rule can't run.
+    ratio: Fraction | None
+    same_day: int
+    new_category: bool
+    amount_history: int
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """The engine's numbers by default; the sweep passes others."""
+    amount_medium: Fraction = Fraction(rules.LARGE_AMOUNT_MEDIUM_RATIO)
+    amount_high: Fraction = Fraction(rules.LARGE_AMOUNT_HIGH_RATIO)
+    velocity: int = rules.VELOCITY_THRESHOLD
+    level_medium: float = rules.RISK_LEVEL_MEDIUM_THRESHOLD
+    level_high: float = rules.RISK_LEVEL_HIGH_THRESHOLD
+
+
+DEFAULT = Thresholds()
+
+
+@dataclass(frozen=True)
 class Score:
     score: float
     level: str
@@ -43,10 +68,10 @@ class Score:
     amount_history: int = 0
 
 
-def level_for(score: float) -> str:
-    if score >= rules.RISK_LEVEL_HIGH_THRESHOLD:
+def level_for(score: float, th: Thresholds = DEFAULT) -> str:
+    if score >= th.level_high:
         return "HIGH"
-    if score >= rules.RISK_LEVEL_MEDIUM_THRESHOLD:
+    if score >= th.level_medium:
         return "MEDIUM"
     return "LOW"
 
@@ -54,14 +79,23 @@ def level_for(score: float) -> str:
 def score_all(
     txns: Iterable[EvalTransaction],
     account_of: Callable[[EvalTransaction], str] = lambda t: t.account_id,
+    th: Thresholds = DEFAULT,
 ) -> dict[str, Score]:
     """Score every transaction. account_of lets the report try other
     definitions of "an account" on the same data."""
+    return {k: score_features(f, th) for k, f in features_all(txns, account_of).items()}
+
+
+def features_all(
+    txns: Iterable[EvalTransaction],
+    account_of: Callable[[EvalTransaction], str] = lambda t: t.account_id,
+) -> dict[str, Features]:
+    """Walk each account's history once and record what every rule sees."""
     by_account: dict[str, list[EvalTransaction]] = defaultdict(list)
     for t in txns:
         by_account[account_of(t)].append(t)
 
-    out: dict[str, Score] = {}
+    out: dict[str, Features] = {}
     for history in by_account.values():
         history.sort(key=lambda t: t.day)
         per_day: dict = defaultdict(int)
@@ -80,7 +114,7 @@ def score_all(
                 j += 1
             today = history[i:j]
             for t in today:
-                out[t.plaid_transaction_id] = _score_one(t, _baseline_for(t, baseline), seen, per_day[day])
+                out[t.plaid_transaction_id] = _features(t, _baseline_for(t, baseline), seen, per_day[day])
             # Only now does today become "earlier" history.
             for t in today:
                 d = _direction(t)
@@ -112,25 +146,29 @@ def _baseline_for(t, baseline) -> tuple[Decimal, int]:
     return (total, count) if count >= rules.MIN_AMOUNT_HISTORY else (Decimal(0), 0)
 
 
-def _score_one(t, total_count, seen, same_day) -> Score:
+def _features(t, total_count, seen, same_day) -> Features:
     total, count = total_count
+    # Exact rational maths, so a ratio of exactly 3 is 3 (decision 55).
+    ratio = Fraction(abs(t.amount)) / (Fraction(total) / count) if count and total else None
+    return Features(ratio, same_day, bool(t.category) and t.category not in seen, count)
+
+
+def score_features(f: Features, th: Thresholds = DEFAULT) -> Score:
     score, fired = 0.0, set()
-    if count and total:
-        # Exact rational maths, so a ratio of exactly 3 is 3 (decision 55).
-        ratio = Fraction(abs(t.amount)) / (Fraction(total) / count)
-        if ratio >= Fraction(rules.LARGE_AMOUNT_HIGH_RATIO):
+    if f.ratio is not None:
+        if f.ratio >= th.amount_high:
             score += rules.SCORE_LARGE_AMOUNT_HIGH
             fired.add(AMOUNT_HIGH)
-        elif ratio >= Fraction(rules.LARGE_AMOUNT_MEDIUM_RATIO):
+        elif f.ratio >= th.amount_medium:
             score += rules.SCORE_LARGE_AMOUNT_MEDIUM
             fired.add(AMOUNT_MEDIUM)
-    if same_day >= rules.VELOCITY_THRESHOLD:
+    if f.same_day >= th.velocity:
         score += rules.SCORE_VELOCITY
         fired.add(VELOCITY)
-    if t.category and t.category not in seen:
+    if f.new_category:
         score += rules.SCORE_NEW_CATEGORY
         fired.add(NEW_CATEGORY)
-    return Score(score, level_for(score), frozenset(fired), count)
+    return Score(score, level_for(score, th), frozenset(fired), f.amount_history)
 
 
 def rules_in(score: float, reasons: list[str]) -> frozenset[str]:
