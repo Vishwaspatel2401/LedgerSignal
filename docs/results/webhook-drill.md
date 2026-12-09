@@ -148,3 +148,76 @@ under Plaid's 10-second limit. In this run all 20 duplicates were folded into th
 worker claimed it, so one sync covered them; one arriving after the claim would still cause one
 more sync, as `syncqueue`'s tests check.
 
+## Decision 65: Postgres slow, stuck or gone (scenarios 11–15)
+
+The service reaches Postgres through [Toxiproxy](https://github.com/Shopify/toxiproxy)
+(`docker compose up -d toxiproxy`), which the drill tells to delay, stall, black-hole or refuse
+the connection; the drill's own checks go straight to Postgres. Webhooks are sent the way Plaid
+sends them: it gives up on a reply after 10 seconds and retries anything it didn't get a 2xx for.
+The drill sends those retries as soon as Postgres is back (Plaid's first is 30 s later). Each
+sync returns one new transaction, so "events published" checks the outbox relay recovered too.
+
+"Before" is `main` after decision 64; "after" adds the 8-second budget. Nothing was lost in either.
+
+### 11. Every Postgres reply 200 ms late
+
+| Measure | Before | After |
+|---|---|---|
+| Replies | 10 × 200 | 10 × 200 |
+| Reply time, median / slowest | 414 ms / 1454 ms | 614 ms / 1437 ms |
+| Replies Plaid gave up on (over 10 s) | 0 | 0 |
+| Items synced | 10 of 10, last after 17.7 s | 10 of 10, last after 18.1 s |
+| Events published | 10 of 10 | 10 of 10 |
+
+### 12. Postgres replies 25 s late for 30 s, then recovers
+
+| Measure | Before | After |
+|---|---|---|
+| Replies during the stall | 10 × no reply within 10 s | 10 × 503 |
+| Reply time, median / slowest | 10001 ms / 10001 ms | 8002 ms / 8003 ms |
+| Replies Plaid gave up on (over 10 s) | 10 | 0 |
+| Plaid's retries after recovery | 10, 10 delivered | 10, 10 delivered |
+| Items synced after recovery | 10 of 10, last after 8.1 s | 10 of 10, last after 8.1 s |
+| Events published | 10 of 10 | 10 of 10 |
+
+### 13. Postgres traffic silently dropped for 20 s, then flows again
+
+| Measure | Before | After |
+|---|---|---|
+| Replies while dropped | 10 × no reply within 10 s | 10 × 503 |
+| Reply time, median / slowest | 10001 ms / 10001 ms | 8002 ms / 8009 ms |
+| Replies Plaid gave up on (over 10 s) | 10 | 0 |
+| Plaid's retries after recovery | 10, 10 delivered | 10, 10 delivered |
+| 5 new webhooks after recovery | 5 × 200 (median / slowest 4 ms / 6 ms) | 5 × 200 (median / slowest 4 ms / 5 ms) |
+| Items synced within 90 s of recovery (10 during + 5 after) | 15 of 15, 10.2 s | 15 of 15, 10.2 s |
+| Events published | 15 of 15 | 15 of 15 |
+
+### 14. Postgres traffic silently dropped for 30 s while no webhooks arrive, then flows again
+
+| Measure | Before | After |
+|---|---|---|
+| 5 webhooks after recovery | 5 × 200 (median / slowest 7 ms / 37 ms) | 5 × 200 (median / slowest 7 ms / 24 ms) |
+| Items synced within 60 s of recovery | 5 of 5, 4.3 s | 5 of 5, 4.3 s |
+| Events published | 5 of 5 | 5 of 5 |
+
+### 15. Postgres refuses connections for 15 s, then comes back
+
+| Measure | Before | After |
+|---|---|---|
+| Replies while down | 10 × 503 | 10 × 503 |
+| Reply time, median / slowest | 2 ms / 12 ms | 2 ms / 5 ms |
+| Replies Plaid gave up on (over 10 s) | 0 | 0 |
+| Plaid's retries after recovery | 10, 10 delivered | 10, 10 delivered |
+| Items synced after recovery | 10 of 10, last after 8.1 s | 10 of 10, last after 8.2 s |
+| Events published | 10 of 10 | 10 of 10 |
+
+- Scenarios 12 and 13 are the change: Plaid used to hit its 10-second limit on every webhook while
+  Postgres wasn't answering, and now gets a 503 at 8 s. Plaid retries both, so the outcome was the
+  same; what changed is that the service no longer depends on the caller hanging up.
+- Scenario 11: a 200 ms delay on every Postgres reply makes a sync's dozen round trips take a few
+  seconds, so 10 webhooks a second apart finish syncing after about 18 s.
+- Scenario 14 found nothing stuck, but Toxiproxy closes its connections when a blackhole is
+  lifted, which a real partition doesn't. See decision 65's trade-offs.
+- Not covered: Kafka latency (the outbox relay is the only writer, and decision 45's drill stopped
+  Kafka outright), and slowness between the service and Plaid's API beyond the key lookup.
+
