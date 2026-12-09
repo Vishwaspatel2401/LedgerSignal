@@ -21,20 +21,8 @@ import (
 	"ledgersignal/ingestion/internal/outbox"
 	"ledgersignal/ingestion/internal/plaidclient"
 	"ledgersignal/ingestion/internal/storage"
-	"ledgersignal/ingestion/internal/worker"
+	"ledgersignal/ingestion/internal/syncqueue"
 	"ledgersignal/ingestion/migrations"
-)
-
-// How many goroutines process background sync jobs, how many jobs can wait,
-// and the retry behavior for jobs that fail. The queue holds at most one
-// waiting job per item (decision 63), so its size is roughly how many
-// different items can be waiting at once; when it's full the webhook handler
-// answers 429 and Plaid retries.
-const (
-	syncWorkerCount = 3
-	syncQueueSize   = 1000
-	syncMaxAttempts = 3               // total tries per job, including the first
-	syncBaseDelay   = 2 * time.Second // doubles each retry: 2s, 4s, ...
 )
 
 // newHTTPServer sets the timeouts Go's http.ListenAndServe leaves at zero
@@ -112,17 +100,18 @@ func main() {
 	// everything else, no separate connection needed.
 	auditLogger := audit.NewLogger(db)
 
-	// Build the background worker pool. The handler function passed in is a
-	// closure — an inline function that "closes over" (captures) plaidClient
-	// and db from this surrounding scope, so every worker can call
-	// the real sync logic without needing a Server instance at all.
-	pool := worker.NewPool(syncWorkerCount, syncQueueSize, syncMaxAttempts, syncBaseDelay, func(ctx context.Context, job worker.Job) error {
-		_, err := api.SyncItemTransactions(ctx, plaidClient, db, job.ItemID)
+	// Sync requests are kept in Postgres (sync_requests) and run by the
+	// queue's workers, so a webhook Plaid got a 200 for is synced even if
+	// this process dies first (decision 64). The closure captures plaidClient
+	// and db, so the queue itself knows nothing about Plaid.
+	syncs := syncqueue.New(db, func(ctx context.Context, itemID string) error {
+		_, err := api.SyncItemTransactions(ctx, plaidClient, db, itemID)
 		return err
 	})
+	syncs.Run(context.Background())
 
 	// Bundle every dependency into one Server, which every handler method will use.
-	srv := api.NewServer(plaidClient, db, pool, auditLogger)
+	srv := api.NewServer(plaidClient, db, syncs, auditLogger)
 
 	// PORT is optional (default 8080), so a second copy can run next to the
 	// usual one, e.g. for a failure drill.

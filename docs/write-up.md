@@ -12,7 +12,7 @@ It's also, honestly, a first production-shaped Go project — not a rewrite of p
 
 Two independently deployable services, connected by one event backbone and one shared database:
 
-- **Go ingestion service** — links accounts via Plaid, normalizes transaction data, handles Plaid's webhooks with a small goroutine worker pool, and publishes a normalized event per transaction to Kafka.
+- **Go ingestion service** — links accounts via Plaid, normalizes transaction data, handles Plaid's webhooks through a sync queue kept in Postgres, and publishes a normalized event per transaction to Kafka.
 - **Python intelligence service** — consumes those events, runs a rule-based risk engine (large-amount, velocity, and new-category checks against an account's own history), and layers Claude-powered enrichment on top: plain-English risk summaries and income classification.
 - **Kafka (Redpanda locally)** — the only channel between the two services. Go never calls Python directly.
 - **Postgres** — shared, but with clear ownership: Go owns `items` and `transactions`; Python owns `risk_signals` and (as of the security-hardening pass) `audit_log`.
@@ -29,11 +29,12 @@ Two are worth calling out specifically, because they're the kind of thing that o
 
 ## Security, treated as a real feature
 
-The webhook endpoint went through three real states, not one:
+The webhook endpoint went through four real states, not one:
 
 1. **Nothing.** `HandleWebhook` trusted every request. Fine for local Sandbox development; a real vulnerability the moment it's exposed publicly (which it was, briefly, via `ngrok`, to test real webhook delivery).
 2. **Rate limiting.** A token bucket (burst of 10, refilling at 2/sec) scoped to just that route via middleware — protects the worker pool's queue from a burst before anything else runs.
 3. **Actual signature verification.** Plaid's documented algorithm, implemented properly: the `Plaid-Verification` header's JWT is checked against Plaid's own published key (fetched and cached by key ID), rejected if older than five minutes, and its `request_body_sha256` claim is checked against the real request body — so a valid signature on a tampered body still fails.
+4. **Measured under attack.** A drill against the real service ([results](results/webhook-drill.md)) showed the rate limiter from step 2 had become the weak point: forgeries used up its tokens and 13 of 20 genuine webhooks were refused. It was removed in favour of a body cap, server timeouts, a limit on lookups of unknown signing keys only, and replies that tell Plaid whether to retry (decision 63). A crash drill then showed accepted webhooks lost from the in-memory queue, so sync requests moved to Postgres (decision 64).
 
 The signature verification code came with a test that matters more than it might look: rather than only proving garbage gets rejected (which a broken implementation would also do), it signs a JWT with a throwaway key in the exact shape Plaid uses and proves a **correctly signed, untampered** request is actually accepted. Both directions, proven, not assumed.
 

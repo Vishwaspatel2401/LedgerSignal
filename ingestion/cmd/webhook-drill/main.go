@@ -378,9 +378,37 @@ func recreateDatabase(ctx context.Context) string {
 	return u.String()
 }
 
+// restart starts a fresh service on clean state: no audit rows, no cursors,
+// no queued sync requests left over from the previous scenario.
 func (d *drill) restart() {
 	d.stop()
 	d.plaid.reset()
+	if d.db != nil {
+		d.resetState()
+	}
+	d.start()
+	if d.db == nil {
+		var err error
+		d.db, err = pgxpool.New(d.ctx, d.dbURL)
+		if err != nil {
+			log.Fatal(err)
+		}
+		d.seed()
+		d.resetState()
+	}
+}
+
+func (d *drill) resetState() {
+	// sync_requests only exists once the durable queue does (decision 64).
+	_, err := d.db.Exec(d.ctx, `TRUNCATE audit_log; UPDATE items SET sync_cursor = NULL;
+		DO $$ BEGIN IF to_regclass('sync_requests') IS NOT NULL THEN TRUNCATE sync_requests; END IF; END $$`)
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// start runs the service binary and waits until it accepts connections.
+func (d *drill) start() {
 	logPath := filepath.Join(os.TempDir(), "ledgersignal-webhook-drill-service.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -403,23 +431,30 @@ func (d *drill) restart() {
 		c, err := net.Dial("tcp", "127.0.0.1:"+servicePort)
 		if err == nil {
 			c.Close()
-			break
+			return
 		}
 		if time.Now().After(deadline) {
 			log.Fatalf("service didn't start; see %s", logPath)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if d.db == nil {
-		d.db, err = pgxpool.New(d.ctx, d.dbURL)
-		if err != nil {
-			log.Fatal(err)
-		}
-		d.seed()
-	}
-	if _, err := d.db.Exec(d.ctx, "TRUNCATE audit_log; UPDATE items SET sync_cursor = NULL"); err != nil {
+}
+
+// crash kills the service the way a power cut or an OOM kill would: no
+// shutdown code runs.
+func (d *drill) crash() {
+	d.cmd.Process.Kill()
+	d.cmd.Wait()
+	d.cmd = nil
+}
+
+// synced counts the given items whose sync committed (their cursor is set).
+func (d *drill) synced(ids []string) int {
+	var n int
+	if err := d.db.QueryRow(d.ctx, "SELECT count(*) FROM items WHERE item_id = ANY($1) AND sync_cursor IS NOT NULL", ids).Scan(&n); err != nil {
 		log.Fatal(err)
 	}
+	return n
 }
 
 func (d *drill) seed() {
@@ -621,6 +656,58 @@ var scenarios = []scenario{
 	{"genuine-burst", "7. 60 genuine webhooks for 60 items at once (Plaid takes 2 s per sync)", genuineBurst},
 	{"duplicate-burst", "8. 20 genuine webhooks for one item at once", duplicateBurst},
 	{"key-outage", "9. Plaid's key endpoint is down when a genuine webhook arrives, then recovers", keyOutage},
+	{"crash", "10. The service is killed with 30 syncs accepted, then restarted", crashWithQueuedSyncs},
+}
+
+// crashWithQueuedSyncs: Plaid gets 200 for 30 webhooks, so it will never send
+// them again. Then the process dies (kill -9) while most of those syncs are
+// still waiting, and comes back. How many items get synced without a new
+// webhook?
+func crashWithQueuedSyncs(d *drill) []measure {
+	const n = 30
+	var ids []string
+	var rs []reply
+	for i := 0; i < n; i++ {
+		id := itemID(i)
+		ids = append(ids, id)
+		h, b := d.genuine(id)
+		rs = append(rs, postBytes(h, b))
+	}
+	time.Sleep(500 * time.Millisecond) // 3 syncs are mid-call to Plaid
+	d.crash()
+	before := d.synced(ids)
+
+	restarted := time.Now()
+	d.start()
+	var allAfter time.Duration
+	at20s := -1
+	deadline := restarted.Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		got := d.synced(ids)
+		if at20s < 0 && time.Since(restarted) >= 20*time.Second {
+			at20s = got
+		}
+		if got == n {
+			allAfter = time.Since(restarted)
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if at20s < 0 {
+		at20s = n // all done before 20 s
+	}
+	after := d.synced(ids)
+	all := "never (gave up after 90 s)"
+	if allAfter > 0 {
+		all = secs(allAfter)
+	}
+	return []measure{
+		{"Replies before the crash", statuses(rs)},
+		{"Items synced when it died", fmt.Sprintf("%d of %d", before, n)},
+		{"Synced within 20 s of the restart (27 waiting × 2 s ÷ 3 workers = 18 s)", fmt.Sprintf("%d of %d", at20s, n)},
+		{"Items synced after the restart, with no new webhook", fmt.Sprintf("%d of %d", after, n)},
+		{"All synced after", all},
+	}
 }
 
 // keyOutage: the service has just started, so its key cache is empty, and
@@ -704,7 +791,7 @@ func signatures(d *drill) []measure {
 	d.waitForSyncs(time.Now(), 3*time.Second)
 	a := d.audit()
 	out = append(out,
-		measure{"Plaid sync calls (the genuine webhook, its repeat, and the repeat starting again after the first committed)", strconv.Itoa(d.plaid.totalSyncs())},
+		measure{"Plaid sync calls for the genuine webhook and its repeat", strconv.Itoa(d.plaid.totalSyncs())},
 		measure{"Audit rows: rejected", strconv.Itoa(a["webhook_rejected"])},
 		measure{"Audit rows: accepted", strconv.Itoa(a["webhook_accepted"])},
 	)

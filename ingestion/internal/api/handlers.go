@@ -25,8 +25,8 @@ import (
 	"ledgersignal/ingestion/internal/plaidclient"
 	"ledgersignal/ingestion/internal/ratelimit"
 	"ledgersignal/ingestion/internal/storage"
+	"ledgersignal/ingestion/internal/syncqueue"
 	"ledgersignal/ingestion/internal/webhookverify"
-	"ledgersignal/ingestion/internal/worker"
 )
 
 // Server holds every dependency our handlers need to do their job.
@@ -35,7 +35,7 @@ import (
 type Server struct {
 	Plaid *plaid.APIClient // the configured Plaid client
 	DB    *pgxpool.Pool    // the Postgres connection pool
-	Pool  *worker.Pool     // the background worker pool — fed by HandleWebhook
+	Syncs SyncRequester    // where HandleWebhook records that an item needs a sync
 	Audit *audit.Logger    // persistent log of security-relevant events
 	// No Kafka producer: handlers never publish. A sync writes its events to
 	// the outbox table, and the outbox relay publishes them (decision 45).
@@ -55,19 +55,24 @@ const (
 	// request. Plaid rotates keys rarely: 5 lookups, then 1 every 10 seconds.
 	keyLookupBurst     = 5
 	keyLookupPerSecond = 0.1
-
-	// Sent with a 429 when the sync queue is full; Plaid honours Retry-After.
-	queueFullRetryAfter = "10"
 )
+
+// SyncRequester records that an item needs a sync. syncqueue.Queue is the
+// real one: it writes the request to Postgres before HandleWebhook answers
+// 200, so a crash can't lose it (decision 64). An interface so a test can
+// make it fail.
+type SyncRequester interface {
+	Request(ctx context.Context, itemID string) (added bool, err error)
+}
 
 // NewServer is a "constructor" — a function whose only job is building a Server
 // with its dependencies already filled in, so callers never build one by hand.
-func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, pool *worker.Pool, auditLogger *audit.Logger) *Server {
+func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequester, auditLogger *audit.Logger) *Server {
 	// &Server{...} creates a Server struct and immediately takes its address (&),
 	// returning a pointer. We return a pointer so every handler method below shares
 	// the exact same Server instance (and therefore the same DB pool/Plaid client),
 	// rather than each accidentally getting its own separate copy.
-	s := &Server{Plaid: plaidClient, DB: db, Pool: pool, Audit: auditLogger}
+	s := &Server{Plaid: plaidClient, DB: db, Syncs: syncs, Audit: auditLogger}
 	s.keyLookups = ratelimit.NewBucket(keyLookupBurst, keyLookupPerSecond)
 	s.rejections = newRejectionAudit(auditLogger.Log)
 	return s
@@ -400,13 +405,19 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	// with a 200 and otherwise ignored; we're not handling those cases yet.
 	sync := "not_needed"
 	if payload.WebhookType == "TRANSACTIONS" && payload.WebhookCode == "SYNC_UPDATES_AVAILABLE" {
-		// Enqueue never waits: it queues the job, finds one for this item
-		// already waiting, or reports the queue full.
-		queued, err := s.Pool.Enqueue(worker.Job{ItemID: payload.ItemID})
+		// Written to Postgres before we answer, so once Plaid has its 200
+		// the sync will happen even if this process dies next. A request for
+		// an item that's already waiting is folded into it.
+		added, err := s.Syncs.Request(r.Context(), payload.ItemID)
 		switch {
-		case errors.Is(err, worker.ErrQueueFull):
-			sync = "queue_full"
-		case queued:
+		case errors.Is(err, syncqueue.ErrUnknownItem):
+			sync = "unknown_item" // genuine, but not an item we hold: nothing to sync
+		case err != nil:
+			// Couldn't record it, so we mustn't say we have: Plaid retries a 503.
+			log.Printf("webhook for %s: recording the sync request: %v", payload.ItemID, err)
+			http.Error(w, "couldn't record the sync, retry later", http.StatusServiceUnavailable)
+			return
+		case added:
 			sync = "queued"
 		default:
 			sync = "already_queued"
@@ -418,14 +429,6 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		"webhook_code": payload.WebhookCode,
 		"sync":         sync,
 	})
-
-	if sync == "queue_full" {
-		// Genuine, but there's no room to remember it. Plaid retries a 429,
-		// after Retry-After seconds, instead of us holding the request open.
-		w.Header().Set("Retry-After", queueFullRetryAfter)
-		http.Error(w, "sync queue full, retry later", http.StatusTooManyRequests)
-		return
-	}
 
 	// 200 tells Plaid "delivery received," not "processing finished."
 	w.WriteHeader(http.StatusOK)

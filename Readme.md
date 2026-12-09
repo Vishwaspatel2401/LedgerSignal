@@ -17,7 +17,8 @@ Plaid Sandbox
      ▼
 ┌──────────────────────────────────┐
 │ ingestion (Go, :8080)            │
-│  chi router → worker pool        │
+│  webhook → sync_requests table   │
+│  sync workers claim from it      │
 │  sync → one DB transaction:      │
 │   rows + outbox events + cursor  │
 │  outbox relay → publish in order │
@@ -74,10 +75,10 @@ ingestion/            Go service
   internal/storage    pgx queries
   internal/kafka      producer
   internal/outbox     relay: outbox table → Kafka, in order
-  internal/worker     goroutine pool with retry/backoff
+  internal/syncqueue  sync requests in Postgres: claim, lease, retry
   internal/crypto     AES-GCM token encryption
   internal/webhookverify  Plaid JWT signature verification
-  internal/ratelimit  token bucket middleware
+  internal/ratelimit  token bucket (limits lookups of new signing keys)
   internal/audit      audit_log writer
   internal/events     Kafka event schema
   migrations/         golang-migrate SQL, embedded and run on startup
@@ -193,9 +194,10 @@ curl -XPOST "localhost:8080/dev/sync-transactions?item_id=<id from above>"
 | POST | `/dev/fire-webhook` | Trigger a Sandbox webhook delivery |
 
 Each webhook reply tells Plaid what to do next: 200 received, 401 forged, 413 too big (both
-final), 503 when the signing key can't be checked right now and 429 with `Retry-After` when the
-sync queue is full (both retried by Plaid). Rejections are written to `audit_log`, summarized
-past 10 a minute ([decision 63](docs/decisions.md)).
+final), and 503 when the signing key can't be checked or the sync request can't be saved right
+now (retried by Plaid). A 200 is only sent once the sync request is in Postgres, so a crash
+can't lose it ([decision 64](docs/decisions.md)). Rejections are written to `audit_log`,
+summarized past 10 a minute ([decision 63](docs/decisions.md)).
 
 ### Intelligence service, port 8000
 
@@ -458,8 +460,10 @@ Exposes the same read queries to any MCP client. Registered in `.mcp.json`.
 cd ingestion && go test ./...
 ```
 
-Covers AES-GCM round-trip and tamper detection, worker retry and backoff, one sync per item at
-a time, webhook signature accept and reject, the webhook endpoint's limits (body size, key
+Covers AES-GCM round-trip and tamper detection, the sync queue against real Postgres (a request
+survives a crash, duplicates fold into one, a webhook during a sync runs it once more, two
+instances never sync one item at once, an abandoned claim is taken over, failures back off and
+park), webhook signature accept and reject, the webhook endpoint's limits (body size, key
 lookups, retryable replies, audit summaries), storage, the Plaid client, the Kafka producer, and the outbox relay: order
 kept across batches, a failed publish marks nothing, an unconfirmed publish is sent again,
 rows queued mid-publish aren't marked, a second relay waits for the lock, and pruning never
@@ -543,9 +547,10 @@ signing key the drill holds; [full results](docs/results/webhook-drill.md)):
 | Forgeries at 50/s, genuine webhooks at 1/s | 13 of 20 genuine refused (429) | 20 of 20 accepted |
 | Audit rows written during that flood | 1,019 | 30 |
 | Forgeries naming a new key ID each time | 49 calls to Plaid | 6 |
-| 60 genuine webhooks at once | 50 refused | 60 accepted, none slower than 21 ms |
+| 60 genuine webhooks at once | 50 refused | 60 accepted, none slower than 50 ms |
 | 20 duplicate webhooks for one item | 21 Plaid sync calls | 2 |
 | Plaid's key endpoint down | 401, which Plaid never retries: webhook lost | 503, retried and synced |
+| Killed with 30 syncs accepted, then restarted | 0 of 30 ever synced | 30 of 30, the last after 32 s |
 
 The Kafka and Postgres tests need `docker compose up -d`. Without it they're skipped locally;
 in CI they fail instead.
@@ -555,7 +560,7 @@ in CI they fail instead.
 | Area | State |
 | --- | --- |
 | Plaid linking, normalization, Postgres | Done |
-| Worker pool, webhooks, retry | Done |
+| Durable sync queue, webhooks, retry | Done |
 | Kafka producer and consumer | Done |
 | Rule-based risk engine | Done |
 | Claude enrichment, NL query, MCP | Done |

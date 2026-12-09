@@ -27,7 +27,7 @@ group them by area, so they aren't always in numeric order.
 | 7 | Idempotent upserts keyed on `plaid_transaction_id` | Data |
 | 8 | Encrypt Plaid access tokens in the application | Security |
 | 9 | Rate limit the webhook before verifying its signature (replaced by 63) | Security |
-| 10 | Webhook work goes through an in-memory worker pool | Ingestion |
+| 10 | Webhook work goes through an in-memory worker pool (replaced by 64) | Ingestion |
 | 11 | Rule-based risk engine, relative to each account's history | Risk |
 | 12 | Claude enrichment is best-effort and never blocks scoring | Risk |
 | 13 | Natural-language queries use fixed read-only tools, not SQL | Risk |
@@ -81,6 +81,7 @@ group them by area, so they aren't always in numeric order.
 | 61 | Keep the hand-set thresholds: a sweep of 840 settings found nothing better | Risk |
 | 62 | A sync saves its cursor only if no other sync of the item moved it first | Reliability |
 | 63 | Webhook limits: bounded body, server timeouts, no shared rate limit, retryable outages, one sync per item | Reliability |
+| 64 | Sync requests live in Postgres: one row per item, claimed with a renewed lease | Reliability |
 
 ---
 
@@ -282,7 +283,8 @@ records that a job was lost.
 **Revisit when:** lost jobs matter. A durable queue (a jobs table, or a Kafka topic) would fix it.
 
 Decision 63 changed how jobs are queued (never blocking, one sync per item at a time), but the
-queue is still in memory, so this trade-off stands.
+queue was still in memory. **Replaced by decision 64**, which moved it to Postgres after a crash
+drill showed 30 accepted webhooks producing 0 syncs.
 
 ### 11. Rule-based risk engine, relative to each account's history
 
@@ -1428,7 +1430,58 @@ forger decide which genuine webhooks got refused.
 - Jobs are still in memory (decision 10): a crash loses the queue, and Plaid won't resend because
   it got 200.
 
-**Revisit when:** running several instances, or when a lost job matters. A sync-requests table
+**Revisit when:** running several instances, or when a lost job matters. (Done in decision 64,
+which also removed the 429 for a full queue: the table has no fixed size.) A sync-requests table
 (one row per item, upserted by the webhook, claimed with `FOR UPDATE SKIP LOCKED`) would make the
 queue durable and give one-sync-per-item across instances.
+
+### 64. Sync requests live in Postgres: one row per item, claimed with a renewed lease
+
+**Decision:** The webhook handler upserts a row in `sync_requests` (one per item) before it
+answers 200, and `internal/syncqueue` runs the syncs. It replaces the in-memory worker pool
+(decisions 10 and 63), which is deleted.
+
+- **Claim:** a worker pushes a due row's `not_before` one lease (30 s) ahead, choosing it with
+  `FOR UPDATE SKIP LOCKED`, so no two workers, in this process or another, claim the same row.
+  While the sync runs it renews the lease every 10 s.
+- **Finish:** the row is deleted only if its `version` is unchanged. Every webhook bumps the version,
+  so one that arrived during the sync leaves the row in place and the item syncs once more.
+- **Crash:** nothing renews the lease, it runs out, and any worker takes the row over.
+- **Failure:** retry after 2 s, then ×4 each time up to an hour. After 8 attempts (about 2 hours)
+  the row is parked (`not_before = 'infinity'`), keeping `last_error`, until the next webhook for
+  the item gives it a fresh start.
+- **Replies:** 503 if the row can't be written (Plaid retries); 200 with nothing queued if the
+  item isn't one we hold (a foreign key on `items`), since a retry wouldn't help.
+
+**Why:** A 200 tells Plaid it can forget the webhook. The drill killed the service with 30
+accepted and waiting: **0 of 30** items were ever synced, before or after the restart, until
+each item's next webhook, which for a quiet account could be days. With the table, **30 of 30**
+synced after the restart with no new webhooks. The 27 that hadn't started were claimed as soon as
+the service was back. The 3 that were mid-sync when it died waited for their lease to run out,
+the last at 32 s.
+
+The table also gives, for free, what decision 63 had to build in memory: one row per item means
+duplicates fold into one request (20 duplicate webhooks: 1 Plaid call, was 2), and the lease means
+one sync per item at a time, now across instances too.
+
+It's the mirror of the outbox (decision 45). The outbox makes "we stored it" imply "we'll publish
+it"; this makes "we told Plaid we have it" imply "we'll sync it". Both work by writing the intent
+to Postgres before acknowledging, then acting on it from a table.
+
+**Trade-off:**
+- A database write per genuine webhook: in a burst of 60, the median reply went from 17 ms to
+  40 ms. Far under Plaid's 10 seconds.
+- If Postgres is down, webhooks get 503 instead of being queued in memory. Plaid retries for 24
+  hours, and a sync can't run without Postgres anyway.
+- After a crash, a sync that was running waits up to one lease (30 s) before it's taken over.
+  A shorter lease recovers sooner but renews more often.
+- Idle workers poll the table every second, in case another instance added a row; requests in
+  this process wake a worker at once. `LISTEN/NOTIFY` would remove the polling, at this volume it
+  isn't worth it.
+- A permanently broken item (say, its login expired) costs 8 Plaid calls over about 2 hours, then
+  stays parked. Nothing yet alerts on parked rows; `SELECT * FROM sync_requests WHERE not_before =
+  'infinity'` finds them.
+
+**Revisit when:** parked rows need someone to act on them (alert, or handle Plaid's
+`ITEM_LOGIN_REQUIRED` by asking the user to re-link), or the polling shows up in database load.
 
