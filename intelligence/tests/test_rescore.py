@@ -35,7 +35,7 @@ def setup_account(session):
 
 
 CORRECT_BIG = (Decimal("40.00"), "MEDIUM",
-               ["Amount is 6.0x this account's average outgoing FOOD_AND_DRINK transaction (5 earlier)"])
+               ["Amount is 6.0x the average of this account's 5 earlier outgoing FOOD_AND_DRINK transactions"])
 
 
 def test_stale_signal_is_corrected_and_its_summary_cleared(db_session):

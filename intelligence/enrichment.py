@@ -100,6 +100,17 @@ def _strip_code_fence(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+# What each income class means. Without this, Claude went by the category
+# label alone: an interest payment in TRANSFER_IN came back as "transfer"
+# once the summary rules were added (decision 66).
+_INCOME_GUIDE = """For income_classification, go by what the money is, not only the category:
+salary is pay from an employer, gig_income is pay from a gig or delivery platform,
+transfer is the account holder's own money moved from another account or app,
+refund is money back for a purchase, and other is anything else.
+
+"""
+
+
 def build_prompt(inp: EnrichmentInput) -> str:
     # Plaid's convention: a negative amount is money coming IN. Only inflows
     # get an income classification; deciding that here keeps the rule
@@ -112,11 +123,17 @@ def build_prompt(inp: EnrichmentInput) -> str:
     )
     return f"""A transaction was flagged by a rule-based risk engine. Write a one-sentence,
 plain-English summary of why, using the reasons given — don't invent new reasons.
+In the summary, use only the facts and numbers given here: don't work out new
+ones (such as an average amount), and don't add details they don't state (such
+as where this transaction came in the day's order, or the merchant when the
+reason names a category). Write it for the account holder: money as $1,234.56,
+categories in plain lowercase words (GENERAL_MERCHANDISE is "general
+merchandise"), and the day by its date, never "today": it will be read later.
 
 Transaction:
 - merchant: {inp.merchant_name or "unknown"}
 - category: {inp.category or "unknown"}
-- amount: {inp.amount} ({"inflow" if is_inflow else "outflow"})
+- amount: {abs(inp.amount):.2f} ({"inflow" if is_inflow else "outflow"})
 - date: {inp.transaction_date}
 
 Risk engine output:
@@ -124,7 +141,7 @@ Risk engine output:
 - score: {inp.risk_score}
 - reasons: {inp.reasons or ["none — this transaction did not trigger any rule"]}
 
-Reply with ONLY a JSON object, no other text:
+{_INCOME_GUIDE if is_inflow else ""}Reply with ONLY a JSON object, no other text:
 {{"summary": "one plain-English sentence", {schema_note}}}"""
 
 

@@ -174,10 +174,11 @@ def score_features(f: Features, th: Thresholds = DEFAULT) -> Score:
 def rules_in(score: float, reasons: list[str]) -> frozenset[str]:
     """Which rules fired, read back from the engine's stored reasons. The
     amount reason reads the same for both strengths, so the score's share
-    tells them apart."""
+    tells them apart. Accepts the amount reason's wording before and after
+    decision 66, since earlier runs stored the old one."""
     fired = set()
     for reason in reasons:
-        if "x this account's average" in reason:
+        if "x this account's average" in reason or "x the average of this account's" in reason:
             other = sum(
                 rules.SCORE_VELOCITY if "transactions for this account" in r else
                 rules.SCORE_NEW_CATEGORY if r.startswith("First transaction in category") else 0

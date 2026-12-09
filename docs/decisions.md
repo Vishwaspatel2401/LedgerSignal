@@ -83,6 +83,7 @@ group them by area, so they aren't always in numeric order.
 | 63 | Webhook limits: bounded body, server timeouts, no shared rate limit, retryable outages, one sync per item | Reliability |
 | 64 | Sync requests live in Postgres: one row per item, claimed with a renewed lease | Reliability |
 | 65 | The webhook answers within 8 seconds whatever is slow behind it; audit rows get 1 | Reliability |
+| 66 | Explanation faithfulness is checked against the rules' reasons, by pattern matching and by hand | Evaluation |
 
 ---
 
@@ -1260,7 +1261,8 @@ of earlier transactions before the rule fires, would both address it without cat
 transactions in the same category and direction, if there are at least 5 of them
 (`MIN_AMOUNT_HISTORY`). Otherwise it uses all earlier transactions in the same direction, if there
 are at least 5. Otherwise it doesn't fire. The reason names what it compared with and how many
-("6.0x this account's average outgoing FOOD_AND_DRINK transaction (5 earlier)").
+("6.0x this account's average outgoing FOOD_AND_DRINK transaction (5 earlier)"; since decision 66,
+"6.0x the average of this account's 5 earlier outgoing FOOD_AND_DRINK transactions").
 
 **Why:** after decision 59, Berka still flagged 4.8% each way, and a what-if showed it was tiny fee
 and interest rows dragging the averages down. Comparing each transaction with its own kind removes
@@ -1529,4 +1531,67 @@ out.
 
 **Revisit when:** someone needs every accepted webhook in `audit_log` (move it into the sync
 request's transaction), or a real outage shows a background loop stuck for longer than keepalive.
+
+## Explanation faithfulness (Phase 3.3)
+
+### 66. Explanation faithfulness is checked against the rules' reasons, by pattern matching and by hand
+
+**Decision:** `intelligence/eval/faithfulness.py` asks Claude for a summary of 200 fixed cases,
+every combination of the three rules and none, 25 each, built with the risk engine's own reason
+functions. Each summary is checked for four faults: a rule mentioned that didn't fire (invented),
+a rule that fired and isn't mentioned (omitted), a number that isn't in the reasons, the
+amount, the date or the score, or a rounding of one (or a dollar figure that isn't the amount),
+and a misstated same-day count ("8 other", "the 10th", "9 transfers"). A summary with none is
+faithful. Every summary of every run was also read and labelled by hand. Claude's
+answers are saved, so the checker can be changed and re-run without paying for new calls.
+
+**Why:**
+- Claude never decides a score here (decision 49); it only words the reasons. That makes
+  faithfulness checkable against ground truth that already exists, which most LLM explanations
+  don't have. Recent work on credit-risk models finds LLM explanations often don't match the
+  attributions behind the decision ([arXiv 2510.25701](https://arxiv.org/abs/2510.25701)) and
+  recommends LLMs as a narrative layer over auditable attributions
+  ([arXiv 2602.18895](https://arxiv.org/abs/2602.18895)); this measures whether ours stays one.
+- Pattern matching, not a second model as judge: a judge would need its own evaluation, and its
+  mistakes would be harder to see than a regular expression's. The checker's own accuracy is
+  measured against summaries read by hand.
+- Fixed synthetic cases, not rows from the database: only 36 stored summaries are for flagged
+  transactions, nearly all with one rule. The cases cover every combination evenly, use the
+  engine's exact wording, and are the same 200 every run.
+- The tests break the checker on purpose: ignoring omitted rules, reading the amount rule's
+  "12 earlier" as same-day activity, and dropping the same-day count checks each made tests fail. The second one found a real flaw
+  in the first version: a bare "12 transactions" counted as velocity, so "the average over 12
+  transactions" would have been marked as an invented rule. A count now needs a day near it.
+
+What the runs changed ([results](results/faithfulness.md)):
+
+- **The reasons were reworded.** Read by hand, the first run had 191/200 faithful, and most faults
+  came from my wording: "(40 earlier)" became "an average of $40", and a bare same-day count
+  became "8 other transactions" or "the 10th transaction". The reasons now say "the average of
+  this account's 40 earlier outgoing transactions" and "8 transactions for this account on
+  2026-05-30, this one included". The re-score's reason parser (`reference_rules.py`) reads both
+  wordings, since stored rows have the old one.
+- **The prompt says to use only the facts and numbers given**, without adding order, merchant or
+  worked-out averages. With the new reasons: 200/200.
+- **The prompt asks for summaries written for the account holder**: money as $1,234.56, plain
+  category names, the date rather than "today", and the amount always with cents. The 200/200 run
+  had raw amounts in 40 summaries and category codes in 89. The prompt that ships: 195/200.
+- **The prompt defines each income class.** The summary rules flipped an interest payment from
+  "other" to "transfer", 10 of 10 calls each way; definitions fixed it without mentioning interest.
+
+**Trade-off:**
+- Readable summaries cost a few faithful ones: 195 instead of 200, all five about the same-day
+  count. Claude samples at its default temperature, so differences of a few summaries between runs
+  are near the noise; the jump from 9 faults to 0 isn't.
+- Pattern matching only sees phrasings it knows. Measured on runs it wasn't tuned on, it caught
+  7 of 7 real faults with 5 false alarms (fixed since); it still misses a merchant named in place
+  of a category, and a comparison stated against the wrong history.
+- The check runs on saved runs, not on every summary before it's stored. In production it would,
+  with the reasons shown when it flags one; here a 2.5% fault rate is documented instead.
+- Hand-labelling 1,000 summaries took time a model judge wouldn't, but it's the only reason the
+  checker's own error rate is known.
+
+**Revisit when:** the prompt or model changes (rerun, and read a sample by hand), a new rule is
+added (its reason needs a pattern and a mention list), or summaries are shown to users (check each
+one before saving it).
 
