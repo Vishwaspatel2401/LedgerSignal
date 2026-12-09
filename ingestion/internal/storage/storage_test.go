@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,9 +20,10 @@ import (
 // two methods our DBPool interface requires. Tests use this instead of a real
 // Postgres connection — no Docker, no live database needed to run these.
 type fakeDB struct {
-	execSQL  string // the last SQL string passed to Exec, captured for inspection
-	execArgs []any  // the last argument list passed to Exec
-	execErr  error  // error to return from Exec, if any
+	execSQL  string            // the last SQL string passed to Exec, captured for inspection
+	execArgs []any             // the last argument list passed to Exec
+	execErr  error             // error to return from Exec, if any
+	execTag  pgconn.CommandTag // command tag to return from Exec (rows affected)
 
 	rowValue []byte // bytes to hand back from QueryRow(...).Scan(...)
 	rowErr   error  // error to return from Scan, if any
@@ -30,7 +32,7 @@ type fakeDB struct {
 func (f *fakeDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.execSQL = sql
 	f.execArgs = args
-	return pgconn.CommandTag{}, f.execErr
+	return f.execTag, f.execErr
 }
 
 func (f *fakeDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
@@ -283,14 +285,27 @@ func TestGetSyncCursor_ReturnsStoredCursor(t *testing.T) {
 	}
 }
 
-func TestSaveSyncCursor_PassesItemAndCursor(t *testing.T) {
-	db := &fakeDB{}
+func TestAdvanceSyncCursor_MovesOnlyFromTheExpectedCursor(t *testing.T) {
+	db := &fakeDB{execTag: pgconn.NewCommandTag("UPDATE 1")}
 
-	if err := SaveSyncCursor(context.Background(), db, "item-1", "cursor-xyz"); err != nil {
-		t.Fatalf("SaveSyncCursor returned an error: %v", err)
+	moved, err := AdvanceSyncCursor(context.Background(), db, "item-1", "cursor-old", "cursor-new")
+	if err != nil || !moved {
+		t.Fatalf("expected the cursor to move, got moved=%v err=%v", moved, err)
 	}
-	if db.execArgs[0] != "item-1" || db.execArgs[1] != "cursor-xyz" {
+	if !strings.Contains(db.execSQL, "COALESCE(sync_cursor, '') = $2") {
+		t.Errorf("the update must check the current cursor, got SQL %q", db.execSQL)
+	}
+	if db.execArgs[0] != "item-1" || db.execArgs[1] != "cursor-old" || db.execArgs[2] != "cursor-new" {
 		t.Errorf("unexpected args %v", db.execArgs)
+	}
+}
+
+func TestAdvanceSyncCursor_ReportsACursorAnotherSyncMoved(t *testing.T) {
+	db := &fakeDB{execTag: pgconn.NewCommandTag("UPDATE 0")}
+
+	moved, err := AdvanceSyncCursor(context.Background(), db, "item-1", "cursor-old", "cursor-new")
+	if err != nil || moved {
+		t.Fatalf("expected moved=false and no error, got moved=%v err=%v", moved, err)
 	}
 }
 

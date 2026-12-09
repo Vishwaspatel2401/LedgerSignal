@@ -79,6 +79,7 @@ group them by area, so they aren't always in numeric order.
 | 59 | Money in and money out each have their own amount baseline | Risk |
 | 60 | Compare an amount with its own category, fall back to its direction, and need 5 earlier | Risk |
 | 61 | Keep the hand-set thresholds: a sweep of 840 settings found nothing better | Risk |
+| 62 | A sync saves its cursor only if no other sync of the item moved it first | Reliability |
 
 ---
 
@@ -903,7 +904,7 @@ to Kafka in `id` order, then sets `published_at`.
 - Events are delayed by up to one poll interval (500ms) when the outbox is idle.
 - Still at-least-once. If the relay publishes and then crashes before marking the rows, they go out again. Consumers are already idempotent (decision 34), so that's fine.
 - The payload is stored as JSONB, so Postgres re-orders the keys. The published bytes aren't identical to what Go first encoded, but they are the same JSON, and the drill checked them against both the schema and the Python model. JSONB lets you query the outbox while debugging (`payload->>'plaid_transaction_id'`).
-- Two concurrent syncs of the same item can still both queue the same events. That isn't new (decision 43's scenario 8), and consumers handle duplicates.
+- Two concurrent syncs of the same item can still both queue the same events. That isn't new (decision 43's scenario 8), and consumers handle duplicates. (Later fixed, along with a worse problem, by decision 62.)
 - Polling, not Postgres `LISTEN/NOTIFY` or change data capture (Debezium). Polling is simple and enough at this volume.
 
 **Revisit when:** event volume makes 500ms polling either too slow or too heavy. Then add
@@ -1322,3 +1323,49 @@ the flag line, and HIGH needs 50, so 5x only decides MEDIUM vs HIGH.
 **Revisit when:** a new feature is added (a population baseline for new accounts, time of day,
 merchant): rerun the sweep, since new signal moves the plateau. Or when review capacity is the
 constraint: then choose by precision at a fixed flag rate, not by F1.
+
+---
+
+## Webhook drill (Phase 3.2)
+
+### 62. A sync saves its cursor only if no other sync of the item moved it first
+
+**Decision:** `applyChanges` starts its database transaction with
+`UPDATE items SET sync_cursor = <new> WHERE item_id = $1 AND COALESCE(sync_cursor, '') = <the cursor this sync started from>`.
+If no row changes, another sync of the same item committed while this one was fetching: this one
+rolls back, re-reads the cursor and fetches again from there (up to 3 times, then the worker pool's
+retry takes over). It replaces `SaveSyncCursor`, which saved the cursor unconditionally at the end.
+
+**Why:** Plaid sends `SYNC_UPDATES_AVAILABLE` whenever new data arrives, so two webhooks for one
+item close together are normal, and the pool's 3 workers will sync the item twice at once. Both
+read the same cursor. If the one that asked Plaid *first* gets its answer *last*, it commits older
+data over newer. A new integration test (scenario 13) forces exactly that order, and before the fix:
+
+| | Expected | Before the fix |
+|---|---|---|
+| The pending transaction that posted | removed | live again, with its older amount |
+| Live total | 10.00 | 20.00 (the purchase counted twice) |
+| Cursor | c3 | c2 (moved backwards) |
+| Events | added, added, removed | the same, then a stale `modified` after `removed` |
+
+The upsert sets `removed_at = NULL` because Plaid listing a transaction means it's live (decision 43,
+scenario 11). That's right for one sync at a time, and it's what let the stale sync bring the pending
+row back. It would only heal at the next sync, which for a quiet account could be days.
+
+Compare-and-swap on the cursor fixes the order problem and the old duplicate problem together: in
+scenario 8 (two syncs that saw the same data) the events now go out once, not twice. Doing the
+UPDATE first in the transaction means the loser waits on the item's row lock, then fails before
+writing anything, and two syncs of one item never apply changes at the same time. It's checked in
+Postgres, so it holds with several ingestion instances too.
+
+**Trade-off:**
+- The losing sync's Plaid calls are wasted, and it calls Plaid again. Cheap next to wrong data.
+- Two syncs of one item still both call Plaid. Merging duplicate jobs in the queue would save that,
+  but that's an efficiency change, not a correctness one.
+- An advisory lock around the whole sync would also serialize it, but it would be held through the
+  Plaid calls, and it only protects syncs that remember to take it. The cursor check protects the
+  one write that matters.
+
+**Revisit when:** syncs move off this worker pool (to a queue keyed by item, for example), where one
+consumer per item would make the race impossible rather than detected.
+

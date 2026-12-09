@@ -213,9 +213,10 @@ func TestSyncIT_FailureMidApplyQueuesNoEvents(t *testing.T) {
 
 // 8. Duplicate webhook delivery, processed concurrently: both jobs sync from
 // the same cursor at the same time. The stored state must still be exactly
-// right. Each job queues its own copy of the events (at-least-once), which
-// is fine because the consumer's writes are idempotent. The fake Plaid holds
-// both requests until both have arrived, so the two syncs really do overlap:
+// right, and the events go out once: whichever job commits second finds the
+// cursor moved, throws its copy away and syncs again from the new cursor,
+// where there's nothing new (decision 62). The fake Plaid holds both
+// requests until both have arrived, so the two syncs really do overlap:
 // without that, the first usually commits its cursor before the second
 // starts, and the second just finds nothing new.
 func TestSyncIT_ConcurrentDuplicateSyncsConverge(t *testing.T) {
@@ -225,6 +226,7 @@ func TestSyncIT_ConcurrentDuplicateSyncsConverge(t *testing.T) {
 		Removed: []string{"pend"},
 		Next:    "c1",
 	}.reply())
+	h.plaid.on("c1", page{Next: "c1"}.reply()) // the loser's second try: nothing new
 	h.plaid.overlap(2)
 
 	var wg sync.WaitGroup
@@ -247,7 +249,8 @@ func TestSyncIT_ConcurrentDuplicateSyncsConverge(t *testing.T) {
 		"t1": live("1.00"), "t2": live("2.00"), "pend": {Amount: "9.00", Pending: true, Removed: true},
 	})
 	expectEqual(t, "cursor", h.cursor(), "c1")
-	expectEqual(t, "event count", len(h.published()), 8) // 4 events per job (3 added + 1 removed)
+	expectEqual(t, "requests", h.plaid.requested(), []string{"", "", "c1"})
+	expectEqual(t, "event count", len(h.published()), 4) // 3 added + 1 removed, once
 }
 
 // 9. Empty sync: nothing changes, no events, but the cursor still advances.
@@ -307,4 +310,45 @@ func TestSyncIT_AddedAndRemovedInOneSyncEndsRemoved(t *testing.T) {
 
 	expectEqual(t, "rows", h.stored(), map[string]storedTxn{"blip": {Amount: "3.00", Pending: true, Removed: true}})
 	expectEqual(t, "live total", h.liveTotal(), "0.00")
+}
+
+// 13. Two syncs of the same item that saw different data. Sync A asks Plaid
+// first, while the transaction is still pending with a new amount, and its
+// answer is slow. Meanwhile the transaction posts, and sync B (a second
+// webhook) asks from the same cursor, gets the newer answer and commits.
+// Then A's older answer arrives. A must not undo B: the pending transaction
+// must stay removed, and the cursor must not go back.
+func TestSyncIT_StaleConcurrentSyncCannotUndoANewerOne(t *testing.T) {
+	h := newHarness(t)
+	h.plaid.on("", page{Added: []tx{{ID: "pend", Amount: 9, Pending: true}}, Next: "c1"}.reply())
+	h.mustSync()
+
+	slow := make(chan struct{})
+	h.plaid.on("c1",
+		page{Modified: []tx{{ID: "pend", Amount: 10, Pending: true}}, Next: "c2"}.reply().after(slow),
+		page{Added: []tx{{ID: "posted", Amount: 10, PendingID: "pend"}}, Removed: []string{"pend"}, Next: "c3"}.reply(),
+	)
+	h.plaid.on("c3", page{Next: "c3"}.reply()) // nothing newer
+
+	errA := make(chan error, 1)
+	go func() {
+		_, err := h.sync()
+		errA <- err
+	}()
+	h.plaid.waitForRequests(2) // "" from the first sync, then A's "c1"
+	if _, err := h.sync(); err != nil {
+		t.Fatalf("sync B failed: %v", err)
+	}
+	close(slow)
+	if err := <-errA; err != nil {
+		t.Fatalf("sync A failed: %v", err)
+	}
+
+	expectEqual(t, "rows", h.stored(), map[string]storedTxn{
+		"pend":   {Amount: "9.00", Pending: true, Removed: true},
+		"posted": {Amount: "10.00", PendingID: "pend"},
+	})
+	expectEqual(t, "live total", h.liveTotal(), "10.00")
+	expectEqual(t, "cursor", h.cursor(), "c3")
+	expectEqual(t, "events", h.published(), []string{"added:pend:9.00", "added:posted:10.00", "removed:pend:9.00"})
 }

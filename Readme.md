@@ -479,7 +479,8 @@ rows, the cursor and the published events:
 | Plaid fails on page 3 of 3 | Nothing stored, retry completes with no gaps or duplicates |
 | Kafka down | Sync still succeeds and saves its cursor; events wait in the outbox and are all published, in order, once Kafka is back |
 | Failure halfway through applying | Nothing committed: no rows, no cursor, no events |
-| Duplicate webhook, run concurrently | Same final state |
+| Duplicate webhook, run concurrently | Same final state, each event published once |
+| Two syncs that saw different data, older one finishes last | The older one can't undo the newer: it finds the cursor moved and syncs again ([decision 62](docs/decisions.md)) |
 | Empty sync | Nothing changes, cursor advances |
 | Modified twice in one sync | Last version wins |
 | Re-added after removal | Live again |
