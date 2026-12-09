@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,8 +28,8 @@ import (
 	"github.com/plaid/plaid-go/v46/plaid"
 
 	"ledgersignal/ingestion/internal/audit"
+	"ledgersignal/ingestion/internal/syncqueue"
 	"ledgersignal/ingestion/internal/testdb"
-	"ledgersignal/ingestion/internal/worker"
 )
 
 type webhookRig struct {
@@ -39,14 +40,14 @@ type webhookRig struct {
 	kid      string // unique per test: webhookverify caches keys for the whole process
 	keyCalls atomic.Int32
 	keyDown  atomic.Bool
-	started  chan string   // item IDs, as the pool starts syncing them
+	started  chan string   // item IDs, as the queue starts syncing them
 	release  chan struct{} // syncs wait until this is closed
 }
 
-// newWebhookRig builds a Server whose pool has `workers` workers and room for
-// `queue` waiting jobs. Syncs block until the test ends, so a test can fill
-// the pool and look at the queue.
-func newWebhookRig(t *testing.T, workers, queue int) *webhookRig {
+// newWebhookRig builds a Server on a real sync queue in a fresh schema.
+// Syncs block until the test ends. With run false the queue's workers never
+// start, so requests stay waiting where a test can look at them.
+func newWebhookRig(t *testing.T, run bool) *webhookRig {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -65,13 +66,27 @@ func newWebhookRig(t *testing.T, workers, queue int) *webhookRig {
 	cfg.Servers = plaid.ServerConfigurations{{URL: fake.URL}}
 
 	g.db = testdb.NewSchema(t, context.Background())
-	pool := worker.NewPool(workers, queue, 1, time.Millisecond, func(ctx context.Context, job worker.Job) error {
-		g.started <- job.ItemID
+	syncs := syncqueue.New(g.db, func(ctx context.Context, itemID string) error {
+		g.started <- itemID
 		<-g.release
 		return nil
 	})
-	g.srv = NewServer(plaid.NewAPIClient(cfg), g.db, pool, audit.NewLogger(g.db))
+	if run {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		syncs.Run(ctx)
+	}
+	g.srv = NewServer(plaid.NewAPIClient(cfg), g.db, syncs, audit.NewLogger(g.db))
 	return g
+}
+
+// addItem stores an item, so a sync request for it has something to point at.
+func (g *webhookRig) addItem(id string) {
+	_, err := g.db.Exec(context.Background(),
+		`INSERT INTO items (item_id, access_token_encrypted) VALUES ($1, '\x00') ON CONFLICT DO NOTHING`, id)
+	if err != nil {
+		g.t.Fatal(err)
+	}
 }
 
 // serveKey is Plaid's /webhook_verification_key/get: our key for our key ID,
@@ -134,7 +149,13 @@ func (g *webhookRig) post(header string, body []byte) *httptest.ResponseRecorder
 	return rec
 }
 
+// genuine sends a correctly signed webhook for a stored item.
 func (g *webhookRig) genuine(item string) *httptest.ResponseRecorder {
+	g.addItem(item)
+	return g.genuineUnstored(item)
+}
+
+func (g *webhookRig) genuineUnstored(item string) *httptest.ResponseRecorder {
 	body := syncBody(item)
 	return g.post(signWebhook(g.t, g.key, g.kid, body), body)
 }
@@ -197,7 +218,7 @@ func expectStatus(t *testing.T, what string, rec *httptest.ResponseRecorder, wan
 }
 
 func TestWebhook_GenuineWebhookStartsASync(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
+	g := newWebhookRig(t, true)
 	expectStatus(t, "genuine", g.genuine("item-1"), http.StatusOK)
 	g.expectStarted("item-1")
 	expectEqual(t, "audit sync outcome", g.syncOutcome("item-1"), "queued")
@@ -206,7 +227,7 @@ func TestWebhook_GenuineWebhookStartsASync(t *testing.T) {
 // The drill sent five 100 MB bodies and the service grew from 18 MB to 804 MB.
 // Now the body is refused once it passes 64 KiB, before any signature check.
 func TestWebhook_OversizedBodyIsRefusedUnread(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
+	g := newWebhookRig(t, true)
 	body := []byte(`{"pad":"` + strings.Repeat("x", 1<<20) + `"}`)
 	expectStatus(t, "1 MB body", g.post(signWebhook(t, g.key, g.kid, body), body), http.StatusRequestEntityTooLarge)
 	expectEqual(t, "key lookups", g.keyCalls.Load(), int32(0))
@@ -215,7 +236,7 @@ func TestWebhook_OversizedBodyIsRefusedUnread(t *testing.T) {
 // Plaid never retries a 401, so answering 401 when we merely couldn't fetch
 // the key loses a genuine webhook. It must be a status Plaid retries.
 func TestWebhook_KeyOutageAsksPlaidToRetry(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
+	g := newWebhookRig(t, true)
 	g.keyDown.Store(true)
 	expectStatus(t, "during the outage", g.genuine("item-1"), http.StatusServiceUnavailable)
 
@@ -228,7 +249,7 @@ func TestWebhook_KeyOutageAsksPlaidToRetry(t *testing.T) {
 // request. Lookups are now limited; the rest get a retryable 503, so a
 // genuine webhook with a newly rotated key would still get through on retry.
 func TestWebhook_LookupsOfNewKeyIDsAreLimited(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
+	g := newWebhookRig(t, true)
 	counts := map[int]int{}
 	for i := 0; i < 30; i++ {
 		body := syncBody("item-1")
@@ -244,7 +265,7 @@ func TestWebhook_LookupsOfNewKeyIDsAreLimited(t *testing.T) {
 // (The drill measured 13 of 20 genuine webhooks refused when a rate limiter
 // sat in front of the route.)
 func TestWebhook_ForgeriesDontCrowdOutGenuineWebhooks(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
+	g := newWebhookRig(t, true)
 	expectStatus(t, "first genuine", g.genuine("item-0"), http.StatusOK) // caches the key
 	for i := 0; i < 200; i++ {
 		expectStatus(t, "forged", g.forged("item-x"), http.StatusUnauthorized)
@@ -255,7 +276,7 @@ func TestWebhook_ForgeriesDontCrowdOutGenuineWebhooks(t *testing.T) {
 // Every forged request used to write one audit row. Now the first 10 per
 // window are written in full and the rest as one summary row.
 func TestWebhook_ARejectionFloodWritesBoundedAuditRows(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
+	g := newWebhookRig(t, true)
 	g.srv.rejections.window = 300 * time.Millisecond
 	for i := 0; i < 50; i++ {
 		g.forged("item-x")
@@ -269,32 +290,36 @@ func TestWebhook_ARejectionFloodWritesBoundedAuditRows(t *testing.T) {
 	}
 }
 
-// A full queue answers at once with 429 and Retry-After, which Plaid honours,
-// instead of holding the request open while it waits for room.
-func TestWebhook_FullQueueAsksPlaidToRetry(t *testing.T) {
-	g := newWebhookRig(t, 1, 1)
-	expectStatus(t, "a", g.genuine("item-a"), http.StatusOK)
-	g.expectStarted("item-a") // the only worker is busy
-	expectStatus(t, "b", g.genuine("item-b"), http.StatusOK)
+// failingRequester is a sync queue whose database is down.
+type failingRequester struct{}
 
-	start := time.Now()
-	rec := g.genuine("item-c")
-	expectStatus(t, "c", rec, http.StatusTooManyRequests)
-	expectEqual(t, "Retry-After", rec.Header().Get("Retry-After"), queueFullRetryAfter)
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("the reply took %s", took)
-	}
-	expectEqual(t, "audit sync outcome", g.syncOutcome("item-c"), "queue_full")
+func (failingRequester) Request(context.Context, string) (bool, error) {
+	return false, errors.New("connection refused")
+}
+
+// If the sync request can't be written, answering 200 would tell Plaid we
+// have it when we don't. 503 makes Plaid retry.
+func TestWebhook_FailingToRecordTheSyncAsksPlaidToRetry(t *testing.T) {
+	g := newWebhookRig(t, true)
+	g.srv.Syncs = failingRequester{}
+	expectStatus(t, "database down", g.genuine("item-1"), http.StatusServiceUnavailable)
+}
+
+// A genuine webhook for an item we don't hold has nothing to sync: it's
+// acknowledged, so Plaid doesn't retry it for a day.
+func TestWebhook_UnknownItemIsAcknowledged(t *testing.T) {
+	g := newWebhookRig(t, true)
+	expectStatus(t, "unknown item", g.genuineUnstored("item-gone"), http.StatusOK)
+	expectEqual(t, "audit sync outcome", g.syncOutcome("item-gone"), "unknown_item")
 }
 
 // A duplicate of a webhook whose sync is still waiting is acknowledged
-// without a second job.
-func TestWebhook_DuplicateOfAWaitingSyncAddsNoJob(t *testing.T) {
-	g := newWebhookRig(t, 1, 10)
-	g.genuine("item-a")
-	g.expectStarted("item-a")
-	expectStatus(t, "b", g.genuine("item-b"), http.StatusOK)
-	expectStatus(t, "b again", g.genuine("item-b"), http.StatusOK)
+// and folded into the waiting request.
+func TestWebhook_DuplicateOfAWaitingSyncAddsNoRequest(t *testing.T) {
+	g := newWebhookRig(t, false)
+	expectStatus(t, "first", g.genuine("item-b"), http.StatusOK)
+	expectEqual(t, "audit sync outcome", g.syncOutcome("item-b"), "queued")
+	expectStatus(t, "again", g.genuine("item-b"), http.StatusOK)
 	expectEqual(t, "audit sync outcome", g.syncOutcome("item-b"), "already_queued")
 }
 
@@ -302,7 +327,7 @@ func TestWebhook_DuplicateOfAWaitingSyncAddsNoJob(t *testing.T) {
 // must share one lookup, not use up the lookup limit and get 503s: the drill
 // saw 4 of 60 refused before lookups were shared.
 func TestWebhook_ABurstOnAColdCacheMakesOneLookup(t *testing.T) {
-	g := newWebhookRig(t, 1, 100)
+	g := newWebhookRig(t, true)
 	codes := make(chan int, 30)
 	var wg sync.WaitGroup
 	for i := 0; i < 30; i++ {

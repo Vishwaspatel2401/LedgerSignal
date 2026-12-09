@@ -21,9 +21,9 @@ Notes on reading the tables:
   other 990 is written when the minute ends, after the drill stops counting.
 - Scenario 7's last sync now finishes at 40 s because all 60 items are synced (60 × 2 s over 3
   workers), instead of 50 being sent back to Plaid to retry 30 seconds or more later.
-- Not covered: several instances (the lookup limit and per-item state are per process; the cursor
-  check in Postgres, decision 62, still keeps the data right), and a crash with jobs queued (they
-  are lost, decision 10).
+- Not covered: several instances. The key-lookup limit and the audit summaries are per process.
+  Since decision 64, one sync per item at a time holds across instances (a lease in Postgres).
+- Scenario 10, the crash, was added with decision 64; see the last section.
 
 ### 1. Forged, tampered and replayed signatures
 
@@ -112,3 +112,39 @@ Notes on reading the tables:
 | Reply while the key endpoint is down | 401 | 503 |
 | Does Plaid retry? | no: Plaid treats this as final | yes: the retry got 200 |
 | Item synced in the end | false | true |
+
+## Decision 64: sync requests in Postgres
+
+All ten scenarios re-run. "Before" here is the code after decision 63 (`main` at d2714b7), where
+accepted sync jobs waited in memory. Scenarios 1–6 and 9 gave the same answers. What changed:
+
+### 10. The service is killed with 30 syncs accepted, then restarted
+
+Plaid had a 200 for all 30, so it would never send them again. The service was killed with
+`kill -9` half a second later, with 3 syncs mid-call to Plaid and 27 waiting.
+
+| Measure | Before | After |
+|---|---|---|
+| Replies before the crash | 30 × 200 | 30 × 200 |
+| Items synced when it died | 0 of 30 | 0 of 30 |
+| Synced within 20 s of the restart (27 waiting × 2 s ÷ 3 workers = 18 s) | 0 of 30 | 27 of 30 |
+| Items synced after the restart, with no new webhook | 0 of 30 | 30 of 30 |
+| All synced after | never (gave up after 90 s) | 32.3 s |
+
+The last 3 are the syncs that were running when the process died: their lease (30 s) had to run
+out before another worker could take them over. (The "before" run didn't record the 20-second
+count; it's 0 because nothing synced in 90 seconds.)
+
+### Other changes
+
+| Measure | Before | After |
+|---|---|---|
+| 60 genuine webhooks at once: reply time, median / slowest | 17 ms / 21 ms | 40 ms / 50 ms |
+| 20 duplicate webhooks for one item: Plaid sync calls | 2 | 1 |
+| 20 duplicate webhooks for one item: last sync finished after | 4.0 s | 2.0 s |
+
+Replies are slower because each genuine webhook now writes a row before answering; still far
+under Plaid's 10-second limit. In this run all 20 duplicates were folded into the item's row before a
+worker claimed it, so one sync covered them; one arriving after the claim would still cause one
+more sync, as `syncqueue`'s tests check.
+
