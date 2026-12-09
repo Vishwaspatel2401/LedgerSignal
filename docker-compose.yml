@@ -48,6 +48,20 @@ services:
       retries: 5
       start_period: 10s
 
+  # Failure drills only (cmd/webhook-drill): a proxy that can add latency to,
+  # stall or cut connections. The drill points the service at 127.0.0.1:25432
+  # instead of Postgres' own 5433 and controls the proxy through its API on
+  # 8474. In the "drill" profile, so a plain `docker compose up -d` leaves it
+  # out; start it with `docker compose up -d toxiproxy`.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    profiles: ["drill"]
+    ports:
+      - "8474:8474"
+      - "25432:25432"
+    depends_on:
+      - postgres
+
 volumes:
   pgdata:
   redpanda_data:

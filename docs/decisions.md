@@ -82,6 +82,7 @@ group them by area, so they aren't always in numeric order.
 | 62 | A sync saves its cursor only if no other sync of the item moved it first | Reliability |
 | 63 | Webhook limits: bounded body, server timeouts, no shared rate limit, retryable outages, one sync per item | Reliability |
 | 64 | Sync requests live in Postgres: one row per item, claimed with a renewed lease | Reliability |
+| 65 | The webhook answers within 8 seconds whatever is slow behind it; audit rows get 1 | Reliability |
 
 ---
 
@@ -1484,4 +1485,48 @@ to Postgres before acknowledging, then acting on it from a table.
 
 **Revisit when:** parked rows need someone to act on them (alert, or handle Plaid's
 `ITEM_LOGIN_REQUIRED` by asking the user to re-link), or the polling shows up in database load.
+
+### 65. The webhook answers within 8 seconds whatever is slow behind it; audit rows get 1
+
+**Decision:** Everything that decides the webhook's reply (checking the signature, which may mean
+asking Plaid for a key, then recording the sync request) shares one 8-second deadline. If it runs
+out the answer is 503, which Plaid retries. Writing the audit row has its own 1-second limit: a row
+that can't be written in time is logged to stdout and dropped, and the reply goes out anyway.
+
+**Why:** Plaid stops waiting after 10 seconds. A Postgres drill (Toxiproxy between the service and
+Postgres, `cmd/webhook-drill` scenarios 11–15) found nothing lost: the slow, stalled, partitioned
+and refused cases all ended with every item synced and every event published. But in the two
+cases where Postgres stopped answering instead of refusing (replies 25 s late; traffic silently
+dropped), **10 of 10** webhooks got no reply before Plaid's 10 seconds. It worked only because
+Plaid hangs up, which cancels the request; a caller that waited longer would have held a goroutine
+and a database connection for as long as Postgres was stuck. With the deadline: **10 × 503 at
+8.0 s**, none over 10 s, and the same results after recovery.
+
+The audit row gets its own limit because it comes after the sync is recorded. A stuck audit write
+would turn a recorded sync into a timeout, Plaid would deliver the webhook again, and the item
+would sync twice. The audit row is a record of the request, not part of the answer.
+
+Tested without Toxiproxy: a sync queue that never answers (503 within the budget), a key endpoint
+that never answers (503, not 401: we couldn't check, which isn't the same as forged), and an audit
+database that accepts connections and never speaks (200 for genuine, 401 for forged). All four
+tests hung until the deadline was added.
+
+Toxiproxy runs in Docker, in a compose profile of its own: `docker compose up -d toxiproxy` starts
+it for the drill, and a plain `docker compose up -d` (or CI, which names its services) leaves it
+out.
+
+**Trade-off:**
+- During a database stall, accepted webhooks can be missing from `audit_log` (stdout still has a
+  line). Writing the audit row in the same transaction as the sync request would keep both or
+  neither, at the cost of the queue knowing about auditing.
+- 8 seconds is long for one webhook, but it's a ceiling, not a target: normal replies take 40 ms.
+  Shorter would answer 503 sooner in a stall, and wrongly 503 a webhook that was about to succeed.
+- The background loops (sync workers, outbox relay, the per-minute rejection summary) still have no
+  deadline on their queries. The drill couldn't make them hang: Toxiproxy closes its connections
+  when a blackhole is lifted, and they reconnected within 5 seconds. A real partition doesn't
+  close anything; TCP keepalive (Go's default, about 2.5 minutes) would. That's a guess, not a
+  measurement.
+
+**Revisit when:** someone needs every accepted webhook in `audit_log` (move it into the sync
+request's transaction), or a real outage shows a background loop stuck for longer than keepalive.
 

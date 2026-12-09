@@ -91,7 +91,7 @@ func main() {
 			continue
 		}
 		log.Printf("== %s", sc.name)
-		d.restart()
+		d.restart(proxied[sc.name])
 		r := result{Name: sc.name, Title: sc.title}
 		r.Measures = sc.run(d)
 		results = append(results, r)
@@ -176,6 +176,7 @@ type fakePlaid struct {
 
 	mu          sync.Mutex
 	keyDown     bool // the key endpoint answers 500, as in a Plaid outage
+	addTxn      bool // each sync returns one new transaction
 	knownFetch  int
 	otherFetch  int
 	syncCalls   map[string]int
@@ -190,6 +191,7 @@ func (f *fakePlaid) reset() {
 	defer f.mu.Unlock()
 	f.knownFetch, f.otherFetch, f.maxInFlight = 0, 0, 0
 	f.keyDown = false
+	f.addTxn = false
 	f.syncCalls = map[string]int{}
 	f.lastSyncEnd = time.Time{}
 }
@@ -273,6 +275,16 @@ func startFakePlaid() *fakePlaid {
 		}
 		f.cursorSeq++
 		cursor := "c" + strconv.Itoa(f.cursorSeq)
+		added := []any{}
+		if f.addTxn {
+			// One new transaction per sync, so the sync writes an outbox
+			// event and the drill can check the relay publishes it.
+			added = append(added, map[string]any{
+				"account_id": "acct-" + item, "transaction_id": "txn-" + cursor,
+				"amount": 12.5, "iso_currency_code": "USD", "date": "2026-11-01",
+				"name": "Drill " + cursor, "pending": false,
+			})
+		}
 		f.mu.Unlock()
 
 		time.Sleep(syncDelay) // a slow Plaid, so syncs overlap and the queue fills
@@ -283,7 +295,7 @@ func startFakePlaid() *fakePlaid {
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
-			"added": []any{}, "modified": []any{}, "removed": []any{},
+			"added": added, "modified": []any{}, "removed": []any{},
 			"next_cursor": cursor, "has_more": false, "request_id": "drill",
 		})
 	})
@@ -339,12 +351,13 @@ func forged(item string) (string, []byte) {
 // Service lifecycle
 
 type drill struct {
-	ctx   context.Context
-	bin   string
-	dbURL string
-	plaid *fakePlaid
-	db    *pgxpool.Pool
-	cmd   *exec.Cmd
+	ctx      context.Context
+	bin      string
+	dbURL    string
+	plaid    *fakePlaid
+	db       *pgxpool.Pool // the drill's own connection: always direct, never through the proxy
+	cmd      *exec.Cmd
+	viaProxy bool
 }
 
 func buildService() string {
@@ -380,9 +393,13 @@ func recreateDatabase(ctx context.Context) string {
 
 // restart starts a fresh service on clean state: no audit rows, no cursors,
 // no queued sync requests left over from the previous scenario.
-func (d *drill) restart() {
+func (d *drill) restart(viaProxy bool) {
 	d.stop()
 	d.plaid.reset()
+	d.viaProxy = viaProxy
+	if viaProxy {
+		resetProxy()
+	}
 	if d.db != nil {
 		d.resetState()
 	}
@@ -400,7 +417,7 @@ func (d *drill) restart() {
 
 func (d *drill) resetState() {
 	// sync_requests only exists once the durable queue does (decision 64).
-	_, err := d.db.Exec(d.ctx, `TRUNCATE audit_log; UPDATE items SET sync_cursor = NULL;
+	_, err := d.db.Exec(d.ctx, `TRUNCATE audit_log, outbox; UPDATE items SET sync_cursor = NULL;
 		DO $$ BEGIN IF to_regclass('sync_requests') IS NOT NULL THEN TRUNCATE sync_requests; END IF; END $$`)
 	if err != nil {
 		log.Fatal(err)
@@ -414,9 +431,13 @@ func (d *drill) start() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	dbURL := d.dbURL
+	if d.viaProxy {
+		dbURL = proxiedURL(d.dbURL)
+	}
 	cmd := exec.Command(d.bin)
 	cmd.Env = append(os.Environ(),
-		"DATABASE_URL="+d.dbURL,
+		"DATABASE_URL="+dbURL,
 		"PORT="+servicePort,
 		"PLAID_API_URL=http://127.0.0.1:"+plaidPort,
 		"KAFKA_TOPIC="+drillTopic,
@@ -570,6 +591,10 @@ type reply struct {
 }
 
 func post(header string, body io.Reader, size int64) reply {
+	return postWith(client, header, body, size)
+}
+
+func postWith(c *http.Client, header string, body io.Reader, size int64) reply {
 	req, _ := http.NewRequest(http.MethodPost, serviceURL, body)
 	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/json")
@@ -577,7 +602,7 @@ func post(header string, body io.Reader, size int64) reply {
 		req.Header.Set("Plaid-Verification", header)
 	}
 	start := time.Now()
-	resp, err := client.Do(req)
+	resp, err := c.Do(req)
 	took := time.Since(start)
 	if err != nil {
 		return reply{err: err, took: took}
@@ -645,6 +670,10 @@ type scenario struct {
 	name, title string
 	run         func(*drill) []measure
 }
+
+// proxied lists scenarios where the service reaches Postgres through
+// Toxiproxy (latency.go).
+var proxied = map[string]bool{}
 
 var scenarios = []scenario{
 	{"signatures", "1. Forged, tampered and replayed signatures", signatures},

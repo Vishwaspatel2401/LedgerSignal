@@ -42,6 +42,9 @@ type Server struct {
 
 	keyLookups *ratelimit.Bucket // limits calls to Plaid for key IDs not yet cached
 	rejections *rejectionAudit   // audit rows for rejected webhooks, summarized in a flood
+
+	webhookBudget time.Duration // the constants below; fields so tests can shrink them
+	auditTimeout  time.Duration
 }
 
 // Limits on the webhook endpoint (decision 63).
@@ -55,6 +58,22 @@ const (
 	// request. Plaid rotates keys rarely: 5 lookups, then 1 every 10 seconds.
 	keyLookupBurst     = 5
 	keyLookupPerSecond = 0.1
+)
+
+// Time limits on the webhook (decision 65). Plaid stops waiting after 10
+// seconds, so the reply must not depend on anything that can hang past that.
+const (
+	// Everything that decides the reply (checking the signature, which may
+	// mean asking Plaid for a key, then recording the sync) gets 8 seconds.
+	// If that runs out the answer is 503 and Plaid retries; the 2 seconds
+	// left are for the network.
+	webhookBudget = 8 * time.Second
+
+	// An audit row is a record of the request, not part of the answer: one
+	// that can't be written in a second is logged to stdout and dropped,
+	// rather than turning a recorded sync into a timeout that Plaid would
+	// deliver again.
+	auditTimeout = 1 * time.Second
 )
 
 // SyncRequester records that an item needs a sync. syncqueue.Queue is the
@@ -75,6 +94,7 @@ func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequest
 	s := &Server{Plaid: plaidClient, DB: db, Syncs: syncs, Audit: auditLogger}
 	s.keyLookups = ratelimit.NewBucket(keyLookupBurst, keyLookupPerSecond)
 	s.rejections = newRejectionAudit(auditLogger.Log)
+	s.webhookBudget, s.auditTimeout = webhookBudget, auditTimeout
 	return s
 }
 
@@ -367,12 +387,18 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := webhookverify.Verify(r.Context(), s.fetchWebhookVerificationKey, r.Header.Get("Plaid-Verification"), rawBody); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), s.webhookBudget)
+	defer cancel()
+
+	if err := webhookverify.Verify(ctx, s.fetchWebhookVerificationKey, r.Header.Get("Plaid-Verification"), rawBody); err != nil {
 		// The reason is logged and audited, not returned to the caller —
 		// telling a forger exactly which check failed would just help them
 		// craft a better forgery. In a flood, only the first few per minute
 		// are written in full (see rejectionAudit).
-		if s.rejections.log(r.Context(), map[string]any{"reason": err.Error(), "remote_addr": r.RemoteAddr}) {
+		auditCtx, cancelAudit := context.WithTimeout(r.Context(), s.auditTimeout)
+		written := s.rejections.log(auditCtx, map[string]any{"reason": err.Error(), "remote_addr": r.RemoteAddr})
+		cancelAudit()
+		if written {
 			log.Printf("rejected webhook: %v", err)
 		}
 		if errors.Is(err, webhookverify.ErrKeyUnavailable) {
@@ -408,7 +434,7 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		// Written to Postgres before we answer, so once Plaid has its 200
 		// the sync will happen even if this process dies next. A request for
 		// an item that's already waiting is folded into it.
-		added, err := s.Syncs.Request(r.Context(), payload.ItemID)
+		added, err := s.Syncs.Request(ctx, payload.ItemID)
 		switch {
 		case errors.Is(err, syncqueue.ErrUnknownItem):
 			sync = "unknown_item" // genuine, but not an item we hold: nothing to sync
@@ -424,11 +450,13 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.Audit.Log(r.Context(), "webhook_accepted", payload.ItemID, map[string]any{
+	auditCtx, cancelAudit := context.WithTimeout(r.Context(), s.auditTimeout)
+	s.Audit.Log(auditCtx, "webhook_accepted", payload.ItemID, map[string]any{
 		"webhook_type": payload.WebhookType,
 		"webhook_code": payload.WebhookCode,
 		"sync":         sync,
 	})
+	cancelAudit()
 
 	// 200 tells Plaid "delivery received," not "processing finished."
 	w.WriteHeader(http.StatusOK)

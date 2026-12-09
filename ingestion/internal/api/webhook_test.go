@@ -40,8 +40,10 @@ type webhookRig struct {
 	kid      string // unique per test: webhookverify caches keys for the whole process
 	keyCalls atomic.Int32
 	keyDown  atomic.Bool
-	started  chan string   // item IDs, as the queue starts syncing them
-	release  chan struct{} // syncs wait until this is closed
+	keySlow  atomic.Bool     // the key endpoint doesn't answer until the caller gives up
+	reqCtx   context.Context // the context requests are sent with; cancelling it is the caller hanging up
+	started  chan string     // item IDs, as the queue starts syncing them
+	release  chan struct{}   // syncs wait until this is closed
 }
 
 // newWebhookRig builds a Server on a real sync queue in a fresh schema.
@@ -55,7 +57,7 @@ func newWebhookRig(t *testing.T, run bool) *webhookRig {
 	b := make([]byte, 6)
 	rand.Read(b)
 	g := &webhookRig{
-		t: t, key: key, kid: "test-key-" + hex.EncodeToString(b),
+		t: t, key: key, kid: "test-key-" + hex.EncodeToString(b), reqCtx: context.Background(),
 		started: make(chan string, 100), release: make(chan struct{}),
 	}
 	t.Cleanup(func() { close(g.release) })
@@ -105,6 +107,10 @@ func (g *webhookRig) serveKey(w http.ResponseWriter, r *http.Request) {
 			"display_message": nil, "request_id": "test",
 		})
 	}
+	if g.keySlow.Load() {
+		<-r.Context().Done()
+		return
+	}
 	switch {
 	case g.keyDown.Load():
 		plaidError(http.StatusInternalServerError, "API_ERROR", "INTERNAL_SERVER_ERROR")
@@ -142,7 +148,7 @@ func signWebhook(t *testing.T, key *ecdsa.PrivateKey, kid string, body []byte) s
 }
 
 func (g *webhookRig) post(header string, body []byte) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/plaid", strings.NewReader(string(body)))
+	req := httptest.NewRequestWithContext(g.reqCtx, http.MethodPost, "/webhooks/plaid", strings.NewReader(string(body)))
 	req.Header.Set("Plaid-Verification", header)
 	rec := httptest.NewRecorder()
 	g.srv.Routes().ServeHTTP(rec, req)

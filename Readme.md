@@ -451,7 +451,7 @@ Exposes the same read queries to any MCP client. Registered in `.mcp.json`.
 - Bank credentials are never stored. Plaid Link handles auth and only the access token is kept.
 - Access tokens are AES-GCM encrypted before hitting Postgres. The Python ORM has no column mapping for the encrypted token, so it cannot leak a field it was never told about.
 - Plaid webhook signatures are verified against Plaid's published key, cached by key ID, rejected past 5 minutes, with `request_body_sha256` checked against the actual body. Tests prove both accept and reject paths.
-- The webhook endpoint holds up under attack, measured by a drill against the real service ([results](docs/results/webhook-drill.md)): request bodies are capped, slow clients are timed out, forgeries can't use up a shared limit that genuine webhooks need, and lookups of unknown signing keys are limited and shared.
+- The webhook endpoint holds up under attack, measured by a drill against the real service ([results](docs/results/webhook-drill.md)): request bodies are capped, slow clients are timed out, forgeries can't use up a shared limit that genuine webhooks need, and lookups of unknown signing keys are limited and shared. It answers within 8 seconds even when Postgres or Plaid's key endpoint is stuck (decision 65).
 - Security-relevant events are written to a queryable `audit_log` table.
 
 ## Testing
@@ -551,6 +551,8 @@ signing key the drill holds; [full results](docs/results/webhook-drill.md)):
 | 20 duplicate webhooks for one item | 21 Plaid sync calls | 2 |
 | Plaid's key endpoint down | 401, which Plaid never retries: webhook lost | 503, retried and synced |
 | Killed with 30 syncs accepted, then restarted | 0 of 30 ever synced | 30 of 30, the last after 32 s |
+| Postgres stops answering (replies 25 s late, or traffic dropped) | no reply before Plaid's 10 s | 503 at 8 s; retried and synced |
+| Postgres slow, stuck, cut off or refusing (5 scenarios, via Toxiproxy) | nothing lost | nothing lost |
 
 The Kafka and Postgres tests need `docker compose up -d`. Without it they're skipped locally;
 in CI they fail instead.
