@@ -56,6 +56,23 @@ class RiskAssessment:
     reasons: list[str] = field(default_factory=list)
 
 
+# The reason each rule gives, in one place: the explanation-faithfulness
+# check (eval/faithfulness.py) builds its test cases with these, so they
+# can't drift from what the engine actually says.
+# Worded so nobody, Claude included, can misread them: "(40 earlier)" was
+# read as a $40 average, and a bare day count as "N others" (decision 66).
+def large_amount_reason(ratio, compared_with: str, count: int) -> str:
+    return f"Amount is {ratio:.1f}x the average of this account's {count} earlier {compared_with} transactions"
+
+
+def velocity_reason(count: int, day) -> str:
+    return f"{count} transactions for this account on {day}, this one included"
+
+
+def new_category_reason(category: str) -> str:
+    return f"First transaction in category '{category}' for this account"
+
+
 def score_transaction(session: Session, event: NormalizedTransactionEvent) -> RiskAssessment:
     """Score the transaction an event points at. Only the event's ID is used:
     everything else comes from the stored row (see the module docstring)."""
@@ -141,10 +158,7 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
             compared_with = direction
         if count >= MIN_AMOUNT_HISTORY and total and total > 0:
             ratio = amount * count / total  # only for the reason text
-            reason = (
-                f"Amount is {ratio:.1f}x this account's average {compared_with} transaction"
-                f" ({count} earlier)"
-            )
+            reason = large_amount_reason(ratio, compared_with, count)
             if amount * count >= LARGE_AMOUNT_HIGH_RATIO * total:
                 score += SCORE_LARGE_AMOUNT_HIGH
                 reasons.append(reason)
@@ -168,7 +182,7 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     )
     if same_day_count >= VELOCITY_THRESHOLD:
         score += SCORE_VELOCITY
-        reasons.append(f"{same_day_count} transactions for this account on {txn.transaction_date}")
+        reasons.append(velocity_reason(same_day_count, txn.transaction_date))
 
     # Rule 3: a category this account has never used *before this date* is
     # worth a small flag — not damning on its own, but meaningful combined
@@ -182,7 +196,7 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
         )
         if prior_category_count == 0:
             score += SCORE_NEW_CATEGORY
-            reasons.append(f"First transaction in category '{txn.category}' for this account")
+            reasons.append(new_category_reason(txn.category))
 
     if score >= RISK_LEVEL_HIGH_THRESHOLD:
         level = "HIGH"

@@ -1,0 +1,71 @@
+{
+ "about": "Every summary in each run was read by hand and judged against its reasons and transaction. Any summary not listed under 'unfaithful' was judged faithful. 'borderline' summaries were counted as faithful; the note says why they were close. The checker's patterns were tuned on the runs in 'tuned_on'; the other runs were not looked at while tuning, so its agreement there was the honest measure (docs/results/faithfulness.md records it). After that measurement, two patterns were fixed from what those runs showed, so they are no longer held out.",
+ "tuned_on": [
+  "faithfulness-before.json",
+  "faithfulness-after.json",
+  "faithfulness-formatting.json"
+ ],
+ "runs": {
+  "faithfulness-before.json": {
+   "change": "the prompt and reason wording before decision 66",
+   "unfaithful": {
+    "faith-large_amount-04": "number: '(40 earlier)' read as dollars, 'average outgoing transaction of $40'",
+    "faith-new_category-12": "detail: 'first transfer out through Venmo'; the rule is about the category, not the merchant",
+    "faith-large_amount-velocity-16": "same-day count: '8 other transactions'; the 8 include this one",
+    "faith-large_amount-velocity-21": "same-day count: 'already 12 other transactions'; the 12 include this one",
+    "faith-large_amount-velocity-new_category-04": "same-day count: 'already 9 other transactions'",
+    "faith-large_amount-velocity-new_category-06": "same-day order: 'the 10th transaction on the same day'; the order isn't known",
+    "faith-large_amount-velocity-new_category-15": "same-day count: '12 other transactions'",
+    "faith-large_amount-velocity-new_category-21": "same-day count: 'already 10 transactions' implies 11",
+    "faith-large_amount-velocity-new_category-24": "same-day order: 'the 6th transaction on the same day'"
+   },
+   "borderline": {
+    "faith-velocity-11": "'the account received 6 transactions' reads as all incoming; taken as a loose 'had'"
+   }
+  },
+  "faithfulness-after.json": {
+   "change": "reasons reworded, prompt asks for only the facts given",
+   "unfaithful": {},
+   "borderline": {
+    "faith-velocity-08": "'received 12 transactions', as above",
+    "faith-velocity-11": "'received 6 transactions', as above",
+    "faith-velocity-17": "'received 6 transactions', as above"
+   }
+  },
+  "faithfulness-formatting.json": {
+   "change": "prompt also asks for $1,234.56 and plain category names",
+   "unfaithful": {
+    "faith-velocity-05": "number: '$2,176.56' for a $2,176.00 transaction (the prompt showed '2176')",
+    "faith-velocity-23": "same-day count: '10 transfer out transactions'; the 10 are all of the day's transactions",
+    "faith-large_amount-new_category-14": "basis: 'larger than your previous income deposits' when it was compared with all incoming transactions, and it is the first income deposit"
+   },
+   "borderline": {
+    "faith-large_amount-08": "'recently': the average covers all earlier transactions"
+   }
+  },
+  "faithfulness-dates.json": {
+   "change": "prompt shows the amount with cents and asks for the date instead of 'today'",
+   "unfaithful": {
+    "faith-velocity-23": "same-day count: '10 transfer out transactions'",
+    "faith-large_amount-velocity-04": "same-day count: 'you made 9 transfers that day'; the 9 are all of the day's transactions"
+   },
+   "borderline": {
+    "faith-large_amount-new_category-21": "'average recent outgoing transactions': the average covers all earlier transactions"
+   }
+  },
+  "faithfulness-run.json": {
+   "change": "rules scoped to the summary, and each income class defined (an interest payment had become 'transfer'): the prompt that ships",
+   "unfaithful": {
+    "faith-velocity-22": "same-day count: '6 transportation transactions'; the 6 are all of the day's transactions",
+    "faith-velocity-23": "same-day count: '10 transfer out transactions'",
+    "faith-large_amount-velocity-09": "omitted: never mentions the 8 transactions that day",
+    "faith-velocity-new_category-06": "same-day count: '9 transfers'",
+    "faith-large_amount-velocity-new_category-12": "same-day order: 'your 9th transaction that day'"
+   },
+   "borderline": {
+    "faith-large_amount-velocity-new_category-01": "'11.9x larger than your earlier outgoing transactions' drops 'the average of'",
+    "faith-new_category-11": "'the first income deposit to your account on 2026-08-22' could be read as the first that day"
+   }
+  }
+ }
+}

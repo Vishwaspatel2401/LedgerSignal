@@ -65,6 +65,17 @@ in the outbox.
 Postgres is shared, with per-service table ownership. Go writes `items` and `transactions`;
 Python writes `risk_signals` and reads the rest. Both write `audit_log`.
 
+## Why Go and Python
+
+Go handles everything Plaid touches: linking, webhooks, the sync, the outbox. That path has to
+answer Plaid within 10 seconds while Postgres or Plaid misbehaves, run many syncs at once, and
+ship as one binary; goroutines and contexts with deadlines fit it well. Python handles scoring and
+Claude, where the Anthropic SDK, pydantic and the data tooling live. The honest cost: two
+toolchains, two CI jobs, and an event contract that could drift, held together by one JSON Schema
+and contract tests on both sides. At this scale one language would have worked; the split is
+worth it for keeping slow Claude work out of the webhook path, not for raw speed
+([decision 1](docs/decisions.md)).
+
 ## Repository layout
 
 ```
@@ -97,7 +108,7 @@ intelligence/         Python service
   queries.py          shared read queries
   mcp_server.py       MCP server exposing the same queries
   models.py, db.py, schemas.py, config.py
-  eval/               income-classification accuracy suite; real-data replay (IEEE-CIS, Berka)
+  eval/               income-classification and explanation-faithfulness checks; real-data replay (IEEE-CIS, Berka)
 
 dashboard/            React 19 + Vite + d3
 docs/                 design notes, bug log, caveats, project plan
@@ -320,6 +331,17 @@ still the ones it describes.
 
 ## Evaluation
 
+Every claim here is a measurement; the details follow.
+
+| What | Result |
+| --- | --- |
+| Risk engine, real fraud labels (IEEE-CIS, 590,540 transactions) | 7.1% precision (2.0x random), 26.8% recall |
+| Risk engine, ordinary bank accounts (Berka, 1,056,320 transactions) | 1.3% flagged, all counted as false alarms |
+| Income classification (Claude) | 10 of 10, including both real Sandbox transactions |
+| Explanation faithfulness (Claude) | 195 of 200 summaries faithful (97.5%), read by hand; the automatic check agrees on all 200 |
+| Transactions sync | 13 of 13 end-to-end scenarios; 5 of 5 deliberate bugs caught; confirmed against recorded Sandbox responses |
+| Failure drills: data lost | 0 in all six (Postgres killed, Kafka stopped, Claude down, webhook attacks, a crash with syncs accepted, Postgres slow or cut off), after the fixes they led to |
+
 ### Risk engine against real fraud labels (IEEE-CIS)
 
 The rules are run against [IEEE-CIS Fraud Detection](https://www.kaggle.com/competitions/ieee-fraud-detection):
@@ -434,7 +456,52 @@ Reports overall accuracy, real-Sandbox-only accuracy, synthetic-only accuracy, a
 per-category breakdown. Real and synthetic numbers are reported separately because real
 Sandbox data contains no salary or gig-income examples at all.
 
-Latest run: 90% overall, 100% on real Sandbox transactions.
+Latest run: 10 of 10, both real Sandbox transactions included. It was 9 of 10 until the prompt
+defined each income class: an interest payment had come back as "transfer"
+([faithfulness results](docs/results/faithfulness.md)).
+
+### Explanation faithfulness
+
+Claude doesn't score anything: the rules do, and each rule that fires writes its reason. Claude
+only turns those reasons into one sentence. So its sentence can be checked against them. A summary
+is faithful if it doesn't mention a rule that didn't fire, doesn't leave out one that did, doesn't
+state a number (a ratio, a count, an amount) that isn't in the reasons or the transaction, and
+doesn't get the same-day count wrong.
+
+```bash
+intelligence/venv/bin/python -m intelligence.eval.faithfulness --run docs/results/faithfulness-run.json
+intelligence/venv/bin/python -m intelligence.eval.faithfulness --check docs/results/faithfulness-run.json
+```
+
+The first calls Claude on 200 fixed cases (every combination of the three rules, and none, 25 each)
+and saves its answers; the second re-checks saved answers without calling Claude. The check is
+pattern matching, not another model judging the first, and its own accuracy is measured against
+summaries read by hand ([results](docs/results/faithfulness.md)).
+
+Every summary in every run was also read by hand:
+
+| Run | Faithful |
+| --- | --- |
+| Before: the old reason wording | 191/200 |
+| Reasons reworded, prompt says use only the facts given | 200/200 |
+| Final, also written for the account holder ($1,234.56, plain category names, dates) | 195/200 |
+
+The first run's faults came from my wording more than from Claude: "(40 earlier)" became "$40",
+and "8 transactions on that day" became "8 other transactions". Rewording the reasons fixed all
+nine. The faults left in the final run are of one kind: the day's count narrowed to one kind of
+transaction ("6 transportation transactions") or given an order ("your 9th transaction"), plus one
+summary that leaves the same-day rule out. The final prompt reads better at the cost of those few.
+
+The checker was tuned on the first three runs. On two runs it hadn't seen, it caught all 7 real
+faults, with 5 false alarms, all one phrasing it then learned. Its first version, written before
+I'd read any output, caught none.
+
+Why it matters: recent work finds that LLM explanations of credit decisions often don't match what
+actually drove them ([AlMarri et al., 2025](https://arxiv.org/abs/2510.25701)), and suggests LLMs
+work better as a narrative layer over attributions that can be audited than as the explainer
+([Geng et al., 2026](https://arxiv.org/abs/2602.18895)). That's this design: the rules are the
+audit trail, Claude writes the sentence, and this check measures whether the sentence stays true
+to them.
 
 ## MCP server
 
@@ -557,6 +624,50 @@ signing key the drill holds; [full results](docs/results/webhook-drill.md)):
 The Kafka and Postgres tests need `docker compose up -d`. Without it they're skipped locally;
 in CI they fail instead.
 
+## Known limitations
+
+- **The rules are simple.** Three hand-set rules, not a model: 7.1% precision on IEEE-CIS. The
+  amount rule needs 5 earlier transactions of the same kind, so it can't judge most new accounts
+  (80% of IEEE-CIS transactions).
+- **One instance of each service is what's been run.** The design allows more (the sync queue
+  uses leases, the outbox relay an advisory lock, the consumers a Kafka group), and the queue's
+  two-instance case is tested, but no multi-instance deployment has been measured. The limit on
+  unknown signing-key lookups and the audit summaries are per process.
+- **Some failures are recorded, not alerted.** A sync that fails 8 times is parked until the
+  next webhook, and nothing alerts on it (decision 64). Only `SYNC_UPDATES_AVAILABLE` webhooks are
+  acted on; an expired login (`ITEM_LOGIN_REQUIRED`) is acknowledged and ignored.
+- **Background loops have no query deadline.** The webhook reply does (8 seconds). If Postgres
+  stops answering, the sync workers and the outbox relay rely on TCP keepalive to notice
+  (decision 65).
+- **During a database stall, some audit rows are dropped** so the reply isn't delayed; stdout
+  still has them (decision 65).
+- **The faithfulness check is pattern matching, and runs offline.** It's measured against
+  hand-read summaries, but an unusual phrasing can still fool it. It checks saved runs; it doesn't
+  stop an unfaithful summary from being stored. 2.5% of summaries in the last run had a fault.
+- **Not deployed, and the dashboard is unfinished.**
+
+## Sandbox vs Production
+
+Everything here runs against Plaid's Sandbox. Moving to Production would change:
+
+- **Access:** Plaid has to approve Production access, and real institutions behave less neatly
+  than Sandbox users. The sync was confirmed against recorded Sandbox responses
+  (`user_transactions_dynamic`, decision 44), and its edge cases are tested, but not against a
+  real bank.
+- **Webhooks:** development receives them through ngrok. Production needs a stable HTTPS
+  endpoint, ideally behind a load balancer that only accepts Plaid's four published IP addresses.
+- **Item lifecycle:** handle `ITEM_LOGIN_REQUIRED` and the other item webhooks by sending the user
+  back through Link in update mode, instead of ignoring them.
+- **Secrets:** the access-token key (`ENCRYPTION_KEY`) and API keys come from `.env` files. They'd
+  move to a secrets manager, with key rotation.
+- **Volume:** scale was tested by replaying IEEE-CIS and Berka through Kafka (about 750
+  transactions a second with 3 consumers), not through Plaid. Production would need its own load
+  test, a Kafka cluster instead of one Redpanda node, and Postgres backups.
+- **Data:** access tokens are encrypted; transaction data isn't encrypted beyond the disk. Real
+  customer data would need retention rules and access controls.
+- **Explanations:** the faithfulness check would run on every summary before it's saved, with the
+  rule engine's own reasons shown in place of any summary it flags.
+
 ## Status
 
 | Area | State |
@@ -573,6 +684,7 @@ in CI they fail instead.
 | Transactional outbox for Go → Kafka | Done |
 | Real-data evaluation: IEEE-CIS replay, precision and recall | Done |
 | Real-data evaluation: Berka replay, false-alarm rate on 1M transactions | Done |
+| Explanation faithfulness, measured against hand labels | Done |
 | CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
 | React dashboard | In progress |
 | Oracle Cloud deployment | Not started |
@@ -581,22 +693,23 @@ Redis was in an early design and was dropped: nothing here is slow enough to nee
 
 ## Roadmap
 
-Correctness comes first, then new features, and every new feature ships with a measurement.
+Correctness came first, then proof, then real data and failure. All three phases are done:
 
-**Phase 1: correctness**
-- Event schema v2: decimal-string amounts, currency, `added`/`modified`/`removed` event types, and pending-to-posted linking. One JSON Schema checked by contract tests on both the Go and Python sides.
-- Correct `/transactions/sync`: a stored cursor, full pagination, handling of modified and removed transactions, and a restart on mutation during pagination.
-- A dead-letter topic for messages that fail processing, manual offset commits, and a replay command.
+- **Correctness:** event schema v2 with decimal amounts and currency, a correct
+  `/transactions/sync` (cursor, pagination, modified and removed, restart on mutation), and a
+  dead-letter topic with replay.
+- **Proof:** end-to-end sync tests checked against deliberate bugs, CI against real Postgres and
+  Redpanda, and a transactional outbox so a Kafka outage can't lose an event.
+- **Real data and failure:** the IEEE-CIS and Berka replays, failure drills for every dependency,
+  and the explanation-faithfulness check.
 
-All three are done.
-
-**Planned after Phase 1**
-- **Cash-flow forecasting and an underwriting summary.** Answers "is this account financially healthy?" alongside "is this transaction risky?". Covers recurring income and bill detection, income stability, and a P10/P50/P90 balance projection that flags a likely shortfall. The underwriting summary gives plain-English reasons rather than a credit-style score. Forecasts are backtested against held-out history.
-- **A merchant-name cache.** A messy bank string such as `POS SQ *BLUE BOTTLE` is cleaned up once and stored in Postgres, so the same string is never sent to Claude twice. Reports the cache hit rate and the API calls saved.
-- **A cross-item linking velocity rule.** Flags bursts of new bank connections, for example several items linked within 24 hours, which is a common early sign of account-takeover or synthetic-identity fraud. It's one more rule in the risk engine, built on the existing `items.created_at` column, with tests for both the firing and non-firing cases.
-- **Latency benchmarks.** k6 load tests against the ingestion service, with p50/p95/p99 latency reported for webhook handling and end-to-end scoring.
+Considered and not built, to keep the scope to what can be measured well: cash-flow forecasting,
+a merchant-name cache, a cross-item velocity rule, and k6 latency benchmarks.
 
 ## Further reading
 
-`docs/write-up.md` is the build write-up: the architectural decisions, the real bugs, and
-the gaps that are still open.
+[Getting Plaid Transactions Sync right: what I learned](docs/write-up.md) is the write-up: six
+things the sync got wrong or nearly wrong, how each was found and measured, and why the Claude
+explanations are checked against the rules. [docs/decisions.md](docs/decisions.md) has every
+design decision with its trade-off, and [docs/results/](docs/results/) the raw drill and evaluation
+results.
