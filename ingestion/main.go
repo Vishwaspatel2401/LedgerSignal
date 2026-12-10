@@ -112,6 +112,8 @@ func main() {
 
 	// Bundle every dependency into one Server, which every handler method will use.
 	srv := api.NewServer(plaidClient, db, syncs, auditLogger)
+	// Where the dashboard runs, so its page can use Plaid Link (cors.go).
+	srv.DashboardOrigin = cmp.Or(os.Getenv("DASHBOARD_ORIGIN"), api.DefaultDashboardOrigin)
 
 	// PORT is optional (default 8080), so a second copy can run next to the
 	// usual one, e.g. for a failure drill.

@@ -15,8 +15,16 @@ import (
 // cheap once the body is capped and lookups of unknown key IDs are limited.
 func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter()
-	r.Post("/link/token", s.HandleCreateLinkToken)
-	r.Post("/link/exchange", s.HandleExchangePublicToken)
+	// Called from the dashboard's page by Plaid Link, so they allow its
+	// origin. OPTIONS is registered too: the browser asks first, and chi
+	// would answer an unregistered method with 405 before the middleware ran.
+	r.Group(func(r chi.Router) {
+		r.Use(s.dashboardCORS)
+		r.Post("/link/token", s.HandleCreateLinkToken)
+		r.Post("/link/exchange", s.HandleExchangePublicToken)
+		r.Options("/link/token", noContent)
+		r.Options("/link/exchange", noContent)
+	})
 	r.Post("/dev/sandbox-link", s.HandleSandboxLink)
 	r.Post("/dev/sandbox-link/custom", s.HandleCustomSandboxLink)
 	r.Post("/dev/sync-transactions", s.HandleSyncTransactions)

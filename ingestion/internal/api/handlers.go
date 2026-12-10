@@ -45,6 +45,9 @@ type Server struct {
 
 	webhookBudget time.Duration // the constants below; fields so tests can shrink them
 	auditTimeout  time.Duration
+
+	// The one browser origin allowed to call the Link routes (cors.go).
+	DashboardOrigin string
 }
 
 // Limits on the webhook endpoint (decision 63).
@@ -91,7 +94,7 @@ func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequest
 	// returning a pointer. We return a pointer so every handler method below shares
 	// the exact same Server instance (and therefore the same DB pool/Plaid client),
 	// rather than each accidentally getting its own separate copy.
-	s := &Server{Plaid: plaidClient, DB: db, Syncs: syncs, Audit: auditLogger}
+	s := &Server{Plaid: plaidClient, DB: db, Syncs: syncs, Audit: auditLogger, DashboardOrigin: DefaultDashboardOrigin}
 	s.keyLookups = ratelimit.NewBucket(keyLookupBurst, keyLookupPerSecond)
 	s.rejections = newRejectionAudit(auditLogger.Log)
 	s.webhookBudget, s.auditTimeout = webhookBudget, auditTimeout
@@ -231,10 +234,22 @@ func (s *Server) HandleExchangePublicToken(w http.ResponseWriter, r *http.Reques
 	}
 	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "exchange_public_token"})
 
+	// Sync it now rather than waiting for Plaid's first webhook, which can't
+	// reach a service running on a laptop. The request goes in the same
+	// durable queue webhooks use, so it's retried if it fails. The item is
+	// linked either way; if the request can't be recorded, the next webhook
+	// or a manual sync picks it up.
+	syncQueued := true
+	if _, err := s.Syncs.Request(ctx, itemID); err != nil {
+		log.Printf("link: item %s linked but its first sync wasn't queued: %v", itemID, err)
+		syncQueued = false
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"item_id": itemID,
-		"status":  "linked",
+	json.NewEncoder(w).Encode(map[string]any{
+		"item_id":     itemID,
+		"status":      "linked",
+		"sync_queued": syncQueued,
 	})
 }
 

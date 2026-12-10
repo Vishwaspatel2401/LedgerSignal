@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { api, type SummaryStats, type TransactionRow } from "../api";
 import { formatAmount } from "../format";
+import { useReload } from "../useReload";
+import { LinkButton } from "./LinkButton";
 import { RiskPill } from "./RiskPill";
 
 export function Overview() {
   const [stats, setStats] = useState<SummaryStats | null>(null);
   const [rows, setRows] = useState<TransactionRow[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [version, reload] = useReload();
 
   useEffect(() => {
     Promise.all([api.summary(), api.transactions(8)])
@@ -15,7 +18,7 @@ export function Overview() {
         setRows(t);
       })
       .catch((e) => setError(String(e)));
-  }, []);
+  }, [version]);
 
   if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
   if (!stats) return <p className="muted">Loading…</p>;
@@ -24,7 +27,7 @@ export function Overview() {
     <div>
       <div className="page-header">
         <h1 className="page-title">Overview</h1>
-        <button className="btn btn-primary">Link account</button>
+        <LinkButton onLinked={reload} />
       </div>
 
       <div className="stat-grid">

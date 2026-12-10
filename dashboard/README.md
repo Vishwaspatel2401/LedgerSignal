@@ -1,32 +1,50 @@
-# React + TypeScript + Vite
+# LedgerSignal dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The screen for LedgerSignal: link a bank account through Plaid Link, see its transactions with
+their risk level, open one to read Claude's summary next to the rules it was written from, and
+ask questions in plain English. React, TypeScript and Vite; charts with d3.
 
-Currently, two official plugins are available:
+## Run it
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+The two services must be running first (see the [main README](../Readme.md)): ingestion on
+port 8080 and intelligence on port 8000.
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev        # http://localhost:5173
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+`npm run lint` and `npm run build` are what CI runs.
+
+## Settings
+
+Set at build time, from the environment or a `.env.local` file ([.env.example](.env.example)):
+
+| Variable | Default | What it is |
+|---|---|---|
+| `VITE_API_URL` | `http://localhost:8000` | The intelligence service: transactions, scores, questions |
+| `VITE_INGESTION_URL` | `http://localhost:8080` | The ingestion service: Plaid Link tokens and the exchange |
+
+If the dashboard runs anywhere other than `http://localhost:5173`, set `DASHBOARD_ORIGIN` on the
+ingestion service to its address too: the Link routes only answer that one browser origin.
+
+## Linking an account
+
+**Link account** asks the ingestion service for a link token, opens Plaid Link (loaded from
+Plaid's CDN, as Plaid requires), and sends the one-time public token it returns back to the
+ingestion service. That service exchanges it for the access token, stores it encrypted and queues
+the item's first sync; the access token never reaches the browser. In Sandbox, sign in to any
+bank with Plaid's test login, `user_good` / `pass_good`.
+
+The transactions follow a few seconds later, once they're synced, sent through Kafka and scored;
+the page reloads itself once more after 10 seconds.
+
+## Pages
+
+| Page | What it shows |
+|---|---|
+| Overview | Linked accounts, flags in the last 7 days, 30-day spend, latest transactions |
+| Transactions | The latest 50; click one for its score, Claude's summary and the rules that fired |
+| Risk trends | Flags over time |
+| Ask | Questions answered by Claude from the database |
+| Accounts | Linked items and how many transactions each has |

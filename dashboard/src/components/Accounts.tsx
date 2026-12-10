@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import { api, type AccountRow } from "../api";
+import { useReload } from "../useReload";
+import { LinkButton } from "./LinkButton";
 
 export function Accounts() {
   const [rows, setRows] = useState<AccountRow[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [version, reload] = useReload();
 
   useEffect(() => {
     api.accounts().then(setRows).catch((e) => setError(String(e)));
-  }, []);
+  }, [version]);
 
   if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
 
@@ -15,7 +18,7 @@ export function Accounts() {
     <div>
       <div className="page-header">
         <h1 className="page-title">Accounts</h1>
-        <button className="btn btn-primary">Link account</button>
+        <LinkButton onLinked={reload} />
       </div>
       <table className="data-table">
         <thead>

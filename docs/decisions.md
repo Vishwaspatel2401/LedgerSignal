@@ -85,6 +85,7 @@ group them by area, so they aren't always in numeric order.
 | 65 | The webhook answers within 8 seconds whatever is slow behind it; audit rows get 1 | Reliability |
 | 66 | Explanation faithfulness is checked against the rules' reasons, by pattern matching and by hand | Evaluation |
 | 67 | A new account's amount is compared with every account's, for the medium score only | Risk |
+| 68 | The dashboard links banks through Plaid Link: CORS for one origin on the Link routes only, and the first sync queued on link | Dashboard |
 
 ---
 
@@ -1678,3 +1679,39 @@ The threshold sweep, rerun with the fallback, still finds nothing better than th
 **Revisit when:** there are enough items that the lookup slows down (roll up closed days), or
 real labels show the population comparison is worse than nothing for some category.
 
+## Dashboard (Phase 5)
+
+### 68. The dashboard links banks through Plaid Link: CORS for one origin on the Link routes only, and the first sync queued on link
+
+**Decision:** The dashboard's **Link account** button asks the ingestion service for a link
+token, opens Plaid Link, and sends the public token back to `/link/exchange`. Three choices go
+with it:
+
+- Only `/link/token` and `/link/exchange` answer a browser on another origin, and only one origin,
+  `DASHBOARD_ORIGIN` (default `http://localhost:5173`). The webhook and `/dev` routes send no CORS
+  headers.
+- The exchange queues the item's first sync in the durable queue (decision 64), instead of waiting
+  for Plaid's first webhook. It still answers "linked" if that fails, with `sync_queued: false`.
+- Plaid's script is loaded from its CDN on the first click by a 70-line module, not through the
+  `react-plaid-link` package.
+
+**Why:** The webhook route is called by Plaid's servers and the `/dev` routes by curl; no browser
+page needs them, so giving them CORS would only widen what another site's page could read. A
+wildcard origin would let any site's page fetch link tokens for this service. Queuing the first
+sync matters because Plaid can't deliver a webhook to a service on a laptop: without it a newly
+linked bank would show no transactions until someone ran `/dev/sync-transactions`. Using the queue
+rather than syncing inside the request keeps the reply fast and gets the queue's retries. Plaid
+requires the script to come from its CDN either way; the package would add a dependency to wrap
+two calls (`create`, `open`).
+
+The access token never reaches the browser: the reply carries only the item ID, and a test checks
+that neither the reply nor the stored row contains the token in plain text.
+
+**Trade-off:** CORS decides which page may read a reply; it isn't authentication. Any program that
+can reach port 8080 can still call these routes, as before (see Known limitations). A failed first
+sync request is logged, not retried by the exchange itself. The script loads on first click, so
+the first Link opens about a second later than it would with the script on the page.
+
+**Revisit when:** the service has users and sign-in (the link token's `client_user_id` should be
+the signed-in user, and the Link routes need auth), or it runs behind a public address that can
+receive webhooks.
