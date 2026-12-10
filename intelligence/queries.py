@@ -24,7 +24,11 @@ _RATIO_PATTERN = re.compile(r"(\d+\.?\d*)x")
 
 
 def _extract_ratio(reasons: list[str]) -> float | None:
+    """The ratio to the account's own average. Not the all-accounts one
+    (decision 67): the dashboard labels this "vs. account average"."""
     for reason in reasons or []:
+        if "across all accounts" in reason:
+            continue
         match = _RATIO_PATTERN.search(reason)
         if match:
             return float(match.group(1))

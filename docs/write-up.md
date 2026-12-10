@@ -168,6 +168,6 @@ Sandbox transactions.
 
 ## What's still open
 
-The rules are simple (7.1% precision on real fraud labels), only one instance of each service has
+The rules are simple (6.8% precision on real fraud labels), only one instance of each service has
 been run, nothing alerts on a sync that keeps failing, and nothing is deployed. The full list, and
 what would change in Production, is in the [README](../Readme.md#known-limitations).

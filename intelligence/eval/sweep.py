@@ -41,19 +41,23 @@ VELOCITY_CAP = max(VELOCITY)  # counts above this all behave the same
 RATIOS = sorted(set(AMOUNT_MEDIUM) | set(AMOUNT_HIGH))
 
 
-def cell_of(f: reference_rules.Features) -> tuple[int, int, bool]:
+def cell_of(f: reference_rules.Features) -> tuple[int, int, int, bool]:
     """band: -1 when the amount rule can't run, else how many of RATIOS the
-    ratio reaches. ratio >= RATIOS[k] exactly when band > k."""
+    ratio reaches. ratio >= RATIOS[k] exactly when band > k. population_band
+    is the same for the all-accounts fallback (decision 67)."""
     band = -1 if f.ratio is None else bisect_right(RATIOS, f.ratio)
-    return band, min(f.same_day, VELOCITY_CAP), f.new_category
+    population_band = -1 if f.population_ratio is None else bisect_right(RATIOS, f.population_ratio)
+    return band, population_band, min(f.same_day, VELOCITY_CAP), f.new_category
 
 
 def score_cell(cell, th: reference_rules.Thresholds) -> float:
-    band, same_day, new_category = cell
+    band, population_band, same_day, new_category = cell
     score = 0.0
     if band > RATIOS.index(th.amount_high):
         score += rules.SCORE_LARGE_AMOUNT_HIGH
     elif band > RATIOS.index(th.amount_medium):
+        score += rules.SCORE_LARGE_AMOUNT_MEDIUM
+    elif population_band > RATIOS.index(th.amount_medium):
         score += rules.SCORE_LARGE_AMOUNT_MEDIUM
     if same_day >= th.velocity:
         score += rules.SCORE_VELOCITY

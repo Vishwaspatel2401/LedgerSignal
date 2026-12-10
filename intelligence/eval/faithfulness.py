@@ -56,7 +56,10 @@ RULES = ("large_amount", "velocity", "new_category")
 # Which rule a reason came from: the engine's own wording, exactly.
 
 _REASON_PATTERNS = {
-    "large_amount": re.compile(r"^Amount is [\d.]+x the average of this account's \d+ earlier .+ transactions$"),
+    "large_amount": re.compile(
+        r"^Amount is [\d.]+x the average of (?:this account's \d+ earlier .+ transactions"
+        r"|\d+ earlier .+ transactions across all accounts; this account has too few of its own to compare with)$"
+    ),
     "velocity": re.compile(r"^\d+ transactions for this account on \d{4}-\d{2}-\d{2}, this one included$"),
     "new_category": re.compile(r"^First transaction in category '.+' for this account$"),
 }

@@ -8,7 +8,12 @@ import pytest
 
 from intelligence.enrichment import EnrichmentInput
 from intelligence.eval import faithfulness as f
-from intelligence.risk_engine import large_amount_reason, new_category_reason, velocity_reason
+from intelligence.risk_engine import (
+    large_amount_reason,
+    new_category_reason,
+    population_amount_reason,
+    velocity_reason,
+)
 
 DAY = date(2026, 8, 29)
 AMOUNT = large_amount_reason(Decimal("5.3"), "outgoing TRAVEL", 12)
@@ -26,6 +31,7 @@ def inp(*reasons: str, amount: str = "1840.00") -> EnrichmentInput:
 
 def test_every_reason_the_engine_writes_is_recognised():
     assert f.rule_of(AMOUNT) == "large_amount"
+    assert f.rule_of(population_amount_reason(Decimal("4.2"), "outgoing", "TRAVEL", 9120)) == "large_amount"
     assert f.rule_of(VELOCITY) == "velocity"
     assert f.rule_of(NEW) == "new_category"
     with pytest.raises(ValueError):
