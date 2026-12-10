@@ -189,7 +189,8 @@ migration step.
 Link a bank from the dashboard: **Link account** opens Plaid Link; in Sandbox, pick any bank and
 sign in with Plaid's test login `user_good` / `pass_good`. The first sync is queued as soon as
 the bank is linked, so its transactions appear a few seconds later, scored. Open one on the
-Transactions page to see Claude's summary above the rules it was written from. Settings and
+Transactions page to see Claude's summary above the rules it was written from; **Flagged** and
+**High** there find flags of any age, which the latest 50 rows often don't include. Settings and
 details are in [dashboard/README.md](dashboard/README.md).
 
 Or seed data end to end without the browser:
@@ -225,7 +226,7 @@ summarized past 10 a minute ([decision 63](docs/decisions.md)).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Liveness, plus the Claude circuit state and how many rows await a summary |
-| GET | `/transactions?limit=` | Recent transactions with their risk signal and the reasons for it |
+| GET | `/transactions?limit=&risk=` | Recent transactions with their risk signal and the reasons for it; `risk=flagged` (MEDIUM and HIGH) or `risk=high` reaches back to the most recent flags, however old |
 | GET | `/accounts` | Linked items with transaction counts |
 | GET | `/summary` | Account count, 7-day flagged counts, 30-day spend |
 | POST | `/query` | Natural-language question, answered via Claude tool use |

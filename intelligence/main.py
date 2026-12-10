@@ -11,6 +11,7 @@ import asyncio
 import logging
 import threading
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -119,10 +120,12 @@ async def health():
 
 
 @app.get("/transactions")
-async def list_transactions(limit: int = 50):
+async def list_transactions(limit: int = 50, risk: Literal["flagged", "high"] | None = None):
+    """risk=flagged gives only MEDIUM and HIGH rows, risk=high only HIGH;
+    anything else is a 422."""
     def _run():
         with SessionLocal() as session:
-            return queries.list_recent_transactions(session, limit)
+            return queries.list_recent_transactions(session, limit, risk)
 
     return await asyncio.to_thread(_run)
 
