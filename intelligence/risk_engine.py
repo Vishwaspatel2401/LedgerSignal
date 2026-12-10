@@ -27,7 +27,7 @@ from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .models import Transaction, is_live
+from .models import CategoryDailyTotal, Transaction, is_live
 from .schemas import NormalizedTransactionEvent
 
 # Thresholds — deliberately simple, named constants rather than magic numbers
@@ -63,6 +63,13 @@ class RiskAssessment:
 # read as a $40 average, and a bare day count as "N others" (decision 66).
 def large_amount_reason(ratio, compared_with: str, count: int) -> str:
     return f"Amount is {ratio:.1f}x the average of this account's {count} earlier {compared_with} transactions"
+
+
+def population_amount_reason(ratio, direction: str, category: str, count: int) -> str:
+    return (
+        f"Amount is {ratio:.1f}x the average of {count} earlier {direction} {category} transactions"
+        " across all accounts; this account has too few of its own to compare with"
+    )
 
 
 def velocity_reason(count: int, day) -> str:
@@ -127,7 +134,13 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
     #   2. if that category has fewer than MIN_AMOUNT_HISTORY, all its earlier
     #      transactions in the same direction, so a large first purchase in a
     #      new category is still compared with something,
-    #   3. if that's fewer than MIN_AMOUNT_HISTORY too, nothing: no flag.
+    #   3. if that's fewer than MIN_AMOUNT_HISTORY too, every account's
+    #      earlier transactions in the same category and direction. A new
+    #      customer's first large purchase used to be skipped: 79.6% of
+    #      IEEE-CIS couldn't be scored. It's weaker evidence than the
+    #      account's own history, so it only ever adds the medium score
+    #      (decision 67),
+    #   4. if even that has fewer than MIN_AMOUNT_HISTORY, no flag.
     # Money in and money out never mix (decision 59; Plaid: positive is money
     # out). Within a direction, different kinds of transaction don't mix
     # either: on real bank data a monthly fee and a cash withdrawal are both
@@ -165,6 +178,22 @@ def score_transaction_id(session: Session, plaid_transaction_id: str) -> RiskAss
             elif amount * count >= LARGE_AMOUNT_MEDIUM_RATIO * total:
                 score += SCORE_LARGE_AMOUNT_MEDIUM
                 reasons.append(reason)
+        elif txn.category:
+            # Running totals kept by a trigger (migration 000013): one row
+            # per item per day, not every earlier transaction.
+            total, count = (
+                session.query(func.sum(CategoryDailyTotal.total), func.sum(CategoryDailyTotal.count))
+                .filter(
+                    CategoryDailyTotal.category == txn.category,
+                    CategoryDailyTotal.money_out == money_out,
+                    CategoryDailyTotal.day < txn.transaction_date,
+                )
+                .one()
+            )
+            if count and count >= MIN_AMOUNT_HISTORY and total and total > 0:
+                if amount * count >= LARGE_AMOUNT_MEDIUM_RATIO * total:
+                    score += SCORE_LARGE_AMOUNT_MEDIUM
+                    reasons.append(population_amount_reason(amount * count / total, direction, txn.category, int(count)))
 
     # Rule 2: transaction velocity — a burst of activity on the same day is a
     # common early signal for both fraud and account takeover. This one counts

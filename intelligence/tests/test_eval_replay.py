@@ -127,7 +127,8 @@ SCENARIO = [
     eval_txn("e-pay-normal", "150.00", D, account="acct-e"),   # 1.5x payments
     eval_txn("e-deposit-6x", "-6.00", D, account="acct-e"),    # 6x deposits
     eval_txn("e-zero", "0.00", D, account="acct-e"),           # no direction
-    # acct-f: the first deposit has no earlier deposits to compare with.
+    # acct-f: the first deposit has no earlier deposits of its own, so it's
+    # compared with everyone's: acct-e's six 1.00 credits (decision 67).
     *[eval_txn(f"f-pay-{i}", "10.00", D - timedelta(days=i + 1), account="acct-f")
       for i in range(5)],
     eval_txn("f-first-deposit", "-100.00", D, account="acct-f"),
@@ -144,6 +145,12 @@ SCENARIO = [
     # acct-h: two earlier transactions aren't enough to say what's typical.
     *[eval_txn(f"h-{i}", "10.00", D - timedelta(days=i + 1), account="acct-h") for i in range(2)],
     eval_txn("h-big", "100.00", D, account="acct-h"),
+    # acct-i: a brand-new account whose very first purchase is huge. Its own
+    # history can't say anything; everyone's earlier W purchases can.
+    eval_txn("i-first-huge", "5000.00", D, account="acct-i"),
+    # acct-j: a category nobody has used before, so there's no one to
+    # compare with either.
+    eval_txn("j-first-unknown", "5000.00", D, account="acct-j", category="NOBODY"),
 ]
 
 
@@ -182,11 +189,19 @@ def test_reference_rules_scenario_results():
     assert r["e-pay-normal"].rules == set()
     assert r["e-deposit-6x"].rules == {R.AMOUNT_HIGH}
     assert r["e-zero"].rules == set()
-    assert r["f-first-deposit"].rules == set()
+    # Everyone's earlier deposits: 1.00 each, so 100.00 is 100x (decision 67).
+    assert r["f-first-deposit"].rules == {R.AMOUNT_POPULATION} and r["f-first-deposit"].score == 20
     # Each kind of transaction against its own kind, and enough history (decision 60).
     assert r["g-cash-normal"].rules == set()        # was MEDIUM: 1000 / 234.62 = 4.3x
     assert r["g-fee-6x"].rules == {R.AMOUNT_HIGH}   # was nothing: 30 / 234.62
-    assert r["h-big"].rules == set()                # was HIGH: 10x, from 2 transactions
+    # Two of its own aren't enough (it was HIGH: 10x, from 2 transactions);
+    # against everyone's 75 earlier W purchases it's 3.7x (decision 67).
+    assert r["h-big"].rules == {R.AMOUNT_POPULATION} and r["h-big"].level == "MEDIUM"
+    # Everyone's average only ever adds the medium score, even at 100x and
+    # with a new category on top: 20 + 15, MEDIUM, never HIGH.
+    assert r["i-first-huge"].rules == {R.AMOUNT_POPULATION, R.NEW_CATEGORY}
+    assert r["i-first-huge"].score == 35 and r["i-first-huge"].level == "MEDIUM"
+    assert r["j-first-unknown"].rules == {R.NEW_CATEGORY}
 
 
 def test_account_definition_changes_the_answer():

@@ -298,17 +298,24 @@ of erroring, so resetting the consumer group offset re-scores history cleanly.
 
 ## Risk scoring
 
-Rules run against the account's own history, not global thresholds. "History" means the
-account's live transactions dated **before** this one, so a score depends only on what was
-known on that date. Later transactions never change it, and re-scoring or replaying gives the
-same answer. The amount is read from the stored row, not the event.
+Rules run against the account's own history, not global thresholds, and fall back to every
+account's only when it has too little. "History" means live transactions dated **before** this
+one, so a score depends only on what was known on that date. Later transactions never change
+it, and re-scoring or replaying gives the same answer. The amount is read from the stored row,
+not the event.
 
 | Rule | Condition | Score |
 | --- | --- | --- |
 | Large amount, high | ≥ 5x the account's average before this date | 40 |
 | Large amount, medium | ≥ 3x the account's average before this date | 20 |
+| Large amount, new account | ≥ 3x every account's average in this category, when the account has fewer than 5 of its own | 20 |
 | Velocity | ≥ 5 transactions on the same day | 25 |
 | New category | No earlier transaction in this category | 15 |
+
+"The account's average" is over its earlier transactions in the same category and direction (money
+in or out), or all of them in that direction if the category has fewer than 5; with fewer than 5
+in either, it's every account's earlier ones in that category, kept as daily totals by a database
+trigger (decisions 59, 60, 67).
 
 Total score maps to `HIGH` at 50 and above, `MEDIUM` at 20 and above, otherwise `LOW`. Each
 firing rule appends a human-readable reason to `reasons`.
@@ -335,8 +342,8 @@ Every claim here is a measurement; the details follow.
 
 | What | Result |
 | --- | --- |
-| Risk engine, real fraud labels (IEEE-CIS, 590,540 transactions) | 7.1% precision (2.0x random), 26.8% recall |
-| Risk engine, ordinary bank accounts (Berka, 1,056,320 transactions) | 1.3% flagged, all counted as false alarms |
+| Risk engine, real fraud labels (IEEE-CIS, 590,540 transactions) | 6.8% precision (1.9x random), 33.1% recall |
+| Risk engine, ordinary bank accounts (Berka, 1,056,320 transactions) | 1.5% flagged, all counted as false alarms |
 | Income classification (Claude) | 10 of 10, including both real Sandbox transactions |
 | Explanation faithfulness (Claude) | 195 of 200 summaries faithful (97.5%), read by hand; the automatic check agrees on all 200 |
 | Transactions sync | 13 of 13 end-to-end scenarios; 5 of 5 deliberate bugs caught; confirmed against recorded Sandbox responses |
@@ -358,24 +365,30 @@ Latest run ([full report](docs/results/ieee-cis.md)), flagging MEDIUM or HIGH:
 
 | | Result |
 |---|---|
-| Flagged | 13.2% of transactions |
-| Precision | **7.1%**, 2.0x the 3.5% you'd get flagging at random |
-| Recall | **26.8%** of fraud flagged |
+| Flagged | 17.0% of transactions |
+| Precision | **6.8%**, 1.9x the 3.5% you'd get flagging at random |
+| Recall | **33.1%** of fraud flagged |
+| HIGH only | 3,599 transactions, 8.8% precision (2.5x random) |
 | Cross-check | a separate in-memory implementation of the rules agrees on all 590,540 |
-| Speed | 784 transactions/s through Kafka (3 instances); 1.4 ms median to score one |
+| Speed | 751 transactions/s through Kafka (3 instances); 1.5 ms median to score one |
 
 What it shows:
-- **Velocity does almost all the work** (7.2% precision). The large-amount rules were worse than
+- **Velocity does most of the work** (7.2% precision). The large-amount rules were worse than
   random (2.5–2.9%) until they needed 5 earlier transactions and compared like with like
-  (decision 60): now 3.7–4.2%, just above random. That also means the amount rule can't score
-  80% of these transactions, whose accounts are too new, so HIGH (which needs a large amount) is
-  rare and not useful on its own.
+  (decision 60): now 3.7–4.2%, just above random.
+- **New accounts are now scored on amount too.** 80% of these transactions come from accounts
+  with fewer than 5 earlier transactions, so the amount rule used to skip them, and a new
+  customer's first large purchase was never flagged. Now they're compared with every account's
+  earlier transactions in the same category, for the medium score only (decision 67). It fires on
+  4.4% of transactions at 6.3% precision, better than the amount rule on accounts' own history.
+  Recall went from 26.8% to 33.1%, precision from 7.1% to 6.8%, and HIGH became useful: 3,599
+  alerts at 8.8% precision, where it had been 59 and none of them fraud.
 - **The account definition matters as much as the rules.** The dataset has no account ID. Using
   `card1` alone gives 1.1x random; card + billing address + the card's first-use day gives 2.0x
   ([decision 53](docs/decisions.md)).
 - **The thresholds aren't the bottleneck.** 840 settings were tuned on the first 4 months and
-  judged on the last 2: the best gained 0.002 F1 and no precision, so the hand-set numbers stay
-  ([sweep](docs/results/ieee-cis-thresholds.md), decision 61).
+  judged on the last 2: the best gained 0.001 F1 and lost precision, so the hand-set numbers
+  stay ([sweep](docs/results/ieee-cis-thresholds.md), decisions 61 and 67).
 - **Real volume found two bugs** that demo data never could: a missing index (58 ms → 1 ms per
   score, decision 54) and a rounding error that missed amounts of exactly 3x (decision 55).
 
@@ -411,22 +424,24 @@ Latest run ([full report](docs/results/berka.md)):
 
 | | Result |
 |---|---|
-| Flagged MEDIUM or HIGH | **1.3%** of transactions, down from 6.6% at the first run |
-| Alert load | 0.07 alerts per account per active month (was 0.37); 5.8% of account-months get one |
-| Accounts flagged at least once | 3,402 of 4,500 (75.6%, was 99.7%) |
+| Flagged MEDIUM or HIGH | **1.5%** of transactions, down from 6.6% at the first run |
+| Alert load | 0.08 alerts per account per active month (was 0.37); 6.6% of account-months get one |
+| Accounts flagged at least once | 3,573 of 4,500 (79.4%, was 99.7%) |
 | Cross-check | the in-memory rules agree on all 1,056,320 |
-| Speed | 752 transactions/s through Kafka (3 instances); 1.5 ms median to score one |
+| Speed | 766 transactions/s through Kafka (3 instances); 1.0 ms median to score one |
 
 What it shows:
-- **False alarms fell by 80% over two fixes, measured on both datasets each time.** The first
-  run flagged 6.6% and nearly every customer. Each fix was checked against IEEE-CIS too, so
-  fewer alerts didn't quietly cost the fraud it catches:
+- **False alarms fell by 77% over three changes, measured on both datasets each time.** The
+  first run flagged 6.6% and nearly every customer. Each change was checked against IEEE-CIS
+  too, so fewer alerts didn't quietly cost the fraud it catches, and the last one, which adds
+  alerts, shows what it costs:
 
   | Amount rule compares with | Berka flagged | IEEE-CIS precision / recall |
   |---|---|---|
   | All earlier transactions | 6.6% | 6.8% / 27.4% |
   | Same direction (money in vs out) | 4.8% | 6.8% / 27.4% |
-  | Same category and direction, at least 5 | **1.3%** | **7.1% / 26.8%** |
+  | Same category and direction, at least 5 | 1.3% | 7.1% / 26.8% |
+  | ...and everyone's average when the account has too few (decision 67) | **1.5%** | **6.8% / 33.1%** |
 - **"Typical for this account" has to mean typical for this kind of transaction.** One average
   over money in and out let small interest credits make every salary look large, and large
   salaries hide unusual spending ([decision 59](docs/decisions.md)). Within one direction, a
@@ -626,9 +641,9 @@ in CI they fail instead.
 
 ## Known limitations
 
-- **The rules are simple.** Three hand-set rules, not a model: 7.1% precision on IEEE-CIS. The
-  amount rule needs 5 earlier transactions of the same kind, so it can't judge most new accounts
-  (80% of IEEE-CIS transactions).
+- **The rules are simple.** Three hand-set rules, not a model: 6.8% precision on IEEE-CIS. A new
+  account's amount is compared with everyone's (decision 67), which can't know that one
+  customer's normal is large.
 - **One instance of each service is what's been run.** The design allows more (the sync queue
   uses leases, the outbox relay an advisory lock, the consumers a Kafka group), and the queue's
   two-instance case is tested, but no multi-instance deployment has been measured. The limit on

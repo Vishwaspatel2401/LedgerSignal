@@ -22,7 +22,7 @@ from .dataset import EvalTransaction
 from .metrics import FLAG_LEVELS, confusion
 
 LATENCY_SAMPLE = 500
-RULES = (R.AMOUNT_HIGH, R.AMOUNT_MEDIUM, R.VELOCITY, R.NEW_CATEGORY)
+RULES = (R.AMOUNT_HIGH, R.AMOUNT_MEDIUM, R.AMOUNT_POPULATION, R.VELOCITY, R.NEW_CATEGORY)
 FLAGGED = FLAG_LEVELS["MEDIUM or HIGH"]
 
 
@@ -105,11 +105,14 @@ def header(run: Run, title: str, facts: list[str]) -> list[str]:
 
 
 def no_history_note(run: Run) -> str:
-    n = sum(1 for t in run.scored
-            if t.amount != 0 and run.reference[t.plaid_transaction_id].amount_history == 0)
-    return (f"{n:,} transactions ({pct(n / len(run.scored))}) had fewer than"
-            f" {MIN_AMOUNT_HISTORY} earlier transactions in their direction to compare with,"
-            " so the amount rule couldn't score them.")
+    few = [run.reference[t.plaid_transaction_id] for t in run.scored
+           if t.amount != 0 and run.reference[t.plaid_transaction_id].amount_history == 0]
+    nobody = sum(1 for s in few if not s.population_compared)
+    return (f"{len(few):,} transactions ({pct(len(few) / len(run.scored))}) had fewer than"
+            f" {MIN_AMOUNT_HISTORY} earlier transactions of their own in their direction, so the"
+            " amount rule compared them with every account's earlier transactions in the same"
+            f" category instead (decision 67). {nobody:,} ({pct(nobody / len(run.scored))}) had"
+            " too few there as well, so the amount rule couldn't score them.")
 
 
 def cross_check(run: Run) -> list[str]:

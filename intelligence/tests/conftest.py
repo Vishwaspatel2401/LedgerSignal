@@ -7,6 +7,7 @@ data, and they leave nothing behind, not even the tables.
 """
 import os
 import uuid
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -15,6 +16,20 @@ from sqlalchemy.orm import Session
 
 from intelligence import config
 from intelligence.db import Base
+
+MIGRATIONS = Path(__file__).resolve().parents[2] / "ingestion" / "migrations"
+# Tables a migration creates along with something SQLAlchemy can't (a
+# trigger), so the migration itself builds them in tests.
+FROM_MIGRATIONS = {"category_daily_totals": "000013_create_category_daily_totals.up.sql"}
+
+
+def apply_migration(connection, filename: str) -> None:
+    """Run one of Go's migrations inside the test's transaction: without its
+    own BEGIN/COMMIT (COMMIT would end the test's transaction) and without
+    CONCURRENTLY (not allowed in a transaction). Same SQL otherwise."""
+    sql = (MIGRATIONS / filename).read_text()
+    lines = [line for line in sql.splitlines() if line.strip() not in ("BEGIN;", "COMMIT;")]
+    connection.exec_driver_sql("\n".join(lines).replace("CONCURRENTLY ", ""))
 
 
 @pytest.fixture
@@ -34,7 +49,12 @@ def db_session():
     connection.execute(text(f"CREATE SCHEMA {schema}"))
     # SET LOCAL only lasts until the end of this transaction.
     connection.execute(text(f"SET LOCAL search_path TO {schema}"))
-    Base.metadata.create_all(connection)
+    Base.metadata.create_all(
+        connection,
+        tables=[t for t in Base.metadata.sorted_tables if t.name not in FROM_MIGRATIONS],
+    )
+    for filename in FROM_MIGRATIONS.values():
+        apply_migration(connection, filename)
 
     # create_savepoint: if code under test calls session.commit(), it commits
     # a savepoint inside our transaction, not the transaction itself.

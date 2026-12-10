@@ -84,6 +84,7 @@ group them by area, so they aren't always in numeric order.
 | 64 | Sync requests live in Postgres: one row per item, claimed with a renewed lease | Reliability |
 | 65 | The webhook answers within 8 seconds whatever is slow behind it; audit rows get 1 | Reliability |
 | 66 | Explanation faithfulness is checked against the rules' reasons, by pattern matching and by hand | Evaluation |
+| 67 | A new account's amount is compared with every account's, for the medium score only | Risk |
 
 ---
 
@@ -1336,6 +1337,11 @@ the flag line, and HIGH needs 50, so 5x only decides MEDIUM vs HIGH.
 merchant): rerun the sweep, since new signal moves the plateau. Or when review capacity is the
 constraint: then choose by precision at a fixed flag rate, not by F1.
 
+**Rerun after decision 67** (the all-accounts fallback): same answer. The best setting on the tune
+months (4x / 5x, 4 a day, score 20) scored F1 0.115 on the test months against today's 0.114,
+recall 33.4% vs 30.3% for 16.7% of transactions flagged vs 14.9%, at lower precision (6.9% vs
+7.1%). The thresholds stay.
+
 ---
 
 ## Webhook drill (Phase 3.2)
@@ -1594,4 +1600,81 @@ What the runs changed ([results](results/faithfulness.md)):
 **Revisit when:** the prompt or model changes (rerun, and read a sample by hand), a new rule is
 added (its reason needs a pattern and a mention list), or summaries are shown to users (check each
 one before saving it).
+
+## Scoring new accounts (Phase 3.1)
+
+### 67. A new account's amount is compared with every account's, for the medium score only
+
+**Decision:** when an account has fewer than 5 earlier transactions of its own in the
+transaction's direction (decision 60), the amount rule compares it with every account's earlier
+transactions in the same category and direction. At 3x that average or more it adds the medium
+score (20), never the high one, whatever the ratio. The reason says so: "Amount is 9.0x the
+average of 40,112 earlier outgoing W transactions across all accounts; this account has too few
+of its own to compare with". The averages come from `category_daily_totals`, one row per item,
+category, direction and day, kept current by a trigger on `transactions` (migration 000013).
+
+**Why:**
+- The rule skipped 470,271 of IEEE-CIS's 590,540 transactions (79.6%): their accounts were too
+  new. So a new customer's first large purchase was never flagged, which is exactly when it
+  matters most.
+- Tried in memory first, on the sweep's time split (decided on the first 120 days, judged on the
+  rest):
+
+  | | Flagged | Precision | Recall | F1 |
+  |---|---|---|---|---|
+  | Tune period, before | 14.1% | 7.1% | 28.3% | 0.113 |
+  | Tune period, with the fallback | 17.9% | 6.7% | 34.3% | 0.112 |
+  | Test period, before | 11.2% | 7.3% | 23.5% | 0.111 |
+  | Test period, with the fallback | 14.9% | 7.1% | 30.3% | 0.115 |
+
+  F1 barely moves either way: it buys recall with a little precision. Stricter fallback
+  thresholds (5x or 10x everyone's average) gave less recall for the same F1, so it uses the
+  rule's own 3x. What decided it is that it catches the case the rule was missing, at a precision
+  (6.3% when it fires) above the amount rule on accounts' own history (3.7–4.2%).
+- Medium points only: everyone's average is weaker evidence than the account's own. Both versions
+  flag the same transactions (any firing is enough to flag), but with high points 11,693
+  transactions became HIGH at 5.8% precision; with medium points only, 3,599 at 8.8%. Before,
+  HIGH was 59 transactions and none were fraud.
+- A table kept by a trigger, not a query over `transactions`: the average of everyone's earlier
+  transactions in one category means reading up to 440,000 rows, for each of 470,000
+  transactions. The table answers it from one row per item per day. A trigger rather than code in
+  Go's sync, because every write goes through it: added, `modified` (amount, category or date
+  changed), `removed` (soft delete), and the evaluation's bulk COPY.
+- One row per item, not one per day for everyone: the syncs of one item already take turns (the
+  cursor row lock, decision 62), so two syncs never wait on the same row and can't deadlock by
+  updating two rows in opposite orders.
+
+**Result**, replayed through the real pipeline ([IEEE-CIS](results/ieee-cis.md),
+[Berka](results/berka.md)); the in-memory rules agree with it on every transaction of both:
+
+| | Before | After |
+|---|---|---|
+| IEEE-CIS flagged | 13.2% | 17.0% |
+| IEEE-CIS precision / recall | 7.1% / 26.8% | 6.8% / 33.1% |
+| IEEE-CIS HIGH: alerts, precision | 59, 0% | 3,599, 8.8% |
+| IEEE-CIS transactions the amount rule can't score | 470,271 (79.6%) | 5,122 (0.9%) |
+| The fallback on its own | | fires on 4.4%, 6.3% fraud, catches 8.0% of fraud |
+| Berka flagged (all counted as false alarms) | 1.3% | 1.5% |
+| Berka accounts flagged at least once | 75.6% | 79.4% |
+| Engine, median per score (IEEE-CIS / Berka) | 1.4 ms / 1.5 ms | 1.5 ms / 1.0 ms |
+
+The threshold sweep, rerun with the fallback, still finds nothing better than the hand-set numbers
+(decision 61).
+
+**Trade-off:**
+- More alerts: 3.8 more points of IEEE-CIS transactions flagged and 0.2 more of Berka's, for 6.3
+  more points of recall. The roughly 22,000 newly flagged IEEE-CIS transactions are 5.8% fraud:
+  better than random (3.5%), worse than what was already flagged (7.1%), so overall precision
+  dips. Worth it if a new customer's first large purchase matters more than review time.
+- A lookup adds up one row per item per day before the transaction's date. Fine for the
+  evaluation (one item) and for a few hundred linked items; with thousands, days that can no
+  longer change would be rolled up into one row for everyone.
+- Every write to `transactions` now also writes `category_daily_totals`, in the same transaction.
+- Everyone's average includes every kind of customer. A first purchase that's large for most
+  customers can be normal for this one; the reason says what it was compared with.
+- Claude has never been asked to summarise this reason: the faithfulness cases (decision 66)
+  were left unchanged so the saved runs stay valid, and checking it would mean a new paid run.
+
+**Revisit when:** there are enough items that the lookup slows down (roll up closed days), or
+real labels show the population comparison is worse than nothing for some category.
 

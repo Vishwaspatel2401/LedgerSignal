@@ -6,7 +6,7 @@ per-service choice matching the polyglot architecture's own rationale
 """
 import uuid
 
-from sqlalchemy import Boolean, Column, Date, DateTime, Integer, Numeric, String, func
+from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Integer, Numeric, String, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from .db import Base
@@ -59,6 +59,22 @@ def is_live():
     Forgetting it double-counts a pending transaction and its posted version.
     """
     return Transaction.removed_at.is_(None)
+
+
+class CategoryDailyTotal(Base):
+    """Every account's live amounts added up per category, direction and day
+    (migration 000013). A trigger on `transactions` keeps it current; this
+    service only reads it. The amount rule uses it when an account has too
+    little history of its own (decision 67)."""
+
+    __tablename__ = "category_daily_totals"
+
+    category = Column(String, primary_key=True)
+    money_out = Column(Boolean, primary_key=True)
+    day = Column(Date, primary_key=True)
+    item_id = Column(String, primary_key=True)
+    total = Column(Numeric(18, 2), nullable=False)
+    count = Column(BigInteger, nullable=False)
 
 
 class RiskSignal(Base):

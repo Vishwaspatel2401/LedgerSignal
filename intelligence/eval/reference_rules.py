@@ -14,8 +14,10 @@ logic, not a copy of the numbers. Same rules as there: amounts and new
 categories compare against earlier days only; velocity counts the whole day.
 Amounts compare with earlier transactions in the same category and direction
 when there are at least MIN_AMOUNT_HISTORY of them, else with all earlier
-transactions in the same direction, else not at all. Money in and money out
-never mix, and a zero amount is skipped.
+transactions in the same direction, else with every account's earlier
+transactions in the same category and direction (medium score only,
+decision 67), else not at all. Money in and money out never mix, and a zero
+amount is skipped.
 """
 from collections import defaultdict
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ from .dataset import EvalTransaction
 
 AMOUNT_HIGH = "amount_high"
 AMOUNT_MEDIUM = "amount_medium"
+AMOUNT_POPULATION = "amount_population"
 VELOCITY = "velocity"
 NEW_CATEGORY = "new_category"
 
@@ -43,6 +46,9 @@ class Features:
     same_day: int
     new_category: bool
     amount_history: int
+    # Amount / every account's average in its category and direction, used
+    # only when ratio is None; None when that has too little history too.
+    population_ratio: Fraction | None = None
 
 
 @dataclass(frozen=True)
@@ -64,8 +70,10 @@ class Score:
     level: str
     rules: frozenset[str]
     # How many earlier transactions the amount rule compared with; 0 when it
-    # had too few (fewer than MIN_AMOUNT_HISTORY) and couldn't run at all.
+    # had too few (fewer than MIN_AMOUNT_HISTORY) of the account's own.
     amount_history: int = 0
+    # Then compared with every account's history instead (decision 67).
+    population_compared: bool = False
 
 
 def level_for(score: float, th: Thresholds = DEFAULT) -> str:
@@ -91,6 +99,8 @@ def features_all(
     account_of: Callable[[EvalTransaction], str] = lambda t: t.account_id,
 ) -> dict[str, Features]:
     """Walk each account's history once and record what every rule sees."""
+    txns = list(txns)
+    population = _population_before(txns)
     by_account: dict[str, list[EvalTransaction]] = defaultdict(list)
     for t in txns:
         by_account[account_of(t)].append(t)
@@ -114,7 +124,9 @@ def features_all(
                 j += 1
             today = history[i:j]
             for t in today:
-                out[t.plaid_transaction_id] = _features(t, _baseline_for(t, baseline), seen, per_day[day])
+                out[t.plaid_transaction_id] = _features(
+                    t, _baseline_for(t, baseline), seen, per_day[day], population[t.plaid_transaction_id]
+                )
             # Only now does today become "earlier" history.
             for t in today:
                 d = _direction(t)
@@ -124,6 +136,27 @@ def features_all(
                         baseline[key] = (total + abs(t.amount), count + 1)
                 seen.add(t.category)
             i = j
+    return out
+
+
+def _population_before(txns) -> dict[str, tuple[Decimal, int]]:
+    """For each transaction, (total, count) of every account's transactions
+    in its category and direction on earlier days: what the engine reads
+    from category_daily_totals. The account definition doesn't matter here."""
+    by_day: dict = defaultdict(list)
+    for t in txns:
+        by_day[t.day].append(t)
+    running: dict = defaultdict(lambda: (Decimal(0), 0))
+    out = {}
+    for day in sorted(by_day):
+        for t in by_day[day]:
+            d = _direction(t)
+            out[t.plaid_transaction_id] = running[(d, t.category)] if d and t.category else (Decimal(0), 0)
+        for t in by_day[day]:
+            d = _direction(t)
+            if d and t.category:
+                total, count = running[(d, t.category)]
+                running[(d, t.category)] = (total + abs(t.amount), count + 1)
     return out
 
 
@@ -146,11 +179,15 @@ def _baseline_for(t, baseline) -> tuple[Decimal, int]:
     return (total, count) if count >= rules.MIN_AMOUNT_HISTORY else (Decimal(0), 0)
 
 
-def _features(t, total_count, seen, same_day) -> Features:
+def _features(t, total_count, seen, same_day, population) -> Features:
     total, count = total_count
     # Exact rational maths, so a ratio of exactly 3 is 3 (decision 55).
     ratio = Fraction(abs(t.amount)) / (Fraction(total) / count) if count and total else None
-    return Features(ratio, same_day, bool(t.category) and t.category not in seen, count)
+    population_ratio = None
+    pop_total, pop_count = population
+    if ratio is None and pop_count >= rules.MIN_AMOUNT_HISTORY and pop_total:
+        population_ratio = Fraction(abs(t.amount)) / (Fraction(pop_total) / pop_count)
+    return Features(ratio, same_day, bool(t.category) and t.category not in seen, count, population_ratio)
 
 
 def score_features(f: Features, th: Thresholds = DEFAULT) -> Score:
@@ -162,13 +199,16 @@ def score_features(f: Features, th: Thresholds = DEFAULT) -> Score:
         elif f.ratio >= th.amount_medium:
             score += rules.SCORE_LARGE_AMOUNT_MEDIUM
             fired.add(AMOUNT_MEDIUM)
+    elif f.population_ratio is not None and f.population_ratio >= th.amount_medium:
+        score += rules.SCORE_LARGE_AMOUNT_MEDIUM
+        fired.add(AMOUNT_POPULATION)
     if f.same_day >= th.velocity:
         score += rules.SCORE_VELOCITY
         fired.add(VELOCITY)
     if f.new_category:
         score += rules.SCORE_NEW_CATEGORY
         fired.add(NEW_CATEGORY)
-    return Score(score, level_for(score, th), frozenset(fired), f.amount_history)
+    return Score(score, level_for(score, th), frozenset(fired), f.amount_history, f.population_ratio is not None)
 
 
 def rules_in(score: float, reasons: list[str]) -> frozenset[str]:
@@ -178,7 +218,9 @@ def rules_in(score: float, reasons: list[str]) -> frozenset[str]:
     decision 66, since earlier runs stored the old one."""
     fired = set()
     for reason in reasons:
-        if "x this account's average" in reason or "x the average of this account's" in reason:
+        if "across all accounts" in reason:
+            fired.add(AMOUNT_POPULATION)
+        elif "x this account's average" in reason or "x the average of this account's" in reason:
             other = sum(
                 rules.SCORE_VELOCITY if "transactions for this account" in r else
                 rules.SCORE_NEW_CATEGORY if r.startswith("First transaction in category") else 0
