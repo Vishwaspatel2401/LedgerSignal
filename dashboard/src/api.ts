@@ -29,6 +29,8 @@ export interface SummaryStats {
   spend_30d: number;
 }
 
+export type RiskFilter = "flagged" | "high";
+
 export interface LinkResult {
   item_id: string;
   sync_queued: boolean; // false: linked, but the first sync wasn't queued
@@ -57,7 +59,9 @@ async function getJSON<T>(path: string): Promise<T> {
 export const api = {
   summary: () => getJSON<SummaryStats>("/summary"),
   accounts: () => getJSON<AccountRow[]>("/accounts"),
-  transactions: (limit = 50) => getJSON<TransactionRow[]>(`/transactions?limit=${limit}`),
+  // risk: "flagged" is MEDIUM and HIGH, "high" only HIGH; both reach back past the latest rows.
+  transactions: (limit = 50, risk?: RiskFilter) =>
+    getJSON<TransactionRow[]>(`/transactions?limit=${limit}${risk ? `&risk=${risk}` : ""}`),
   ask: async (question: string): Promise<string> =>
     (await postJSON<{ answer: string }>(`${BASE_URL}/query`, { question })).answer,
   linkToken: async (): Promise<string> =>
