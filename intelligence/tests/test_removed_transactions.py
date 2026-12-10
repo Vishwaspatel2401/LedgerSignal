@@ -114,6 +114,22 @@ def test_recent_transactions_hide_removed(db_session):
     assert [r["plaid_transaction_id"] for r in rows] == ["coffee-posted"]
 
 
+def test_recent_transactions_carry_the_rules_reasons(db_session):
+    # The dashboard shows these under Claude's summary, so a reader can check
+    # the summary against what it was written from.
+    add_txn(db_session, "scored", "900.00")
+    add_txn(db_session, "unscored", "5.00")
+    reasons = ["Amount is 6.0x the account's average", "5 transactions on the same day"]
+    db_session.add(RiskSignal(plaid_transaction_id="scored", risk_score=65,
+                              risk_level="HIGH", reasons=reasons))
+    db_session.flush()
+
+    rows = {r["plaid_transaction_id"]: r for r in queries.list_recent_transactions(db_session)}
+
+    assert rows["scored"]["reasons"] == reasons
+    assert rows["unscored"]["reasons"] == []
+
+
 def test_flagged_transactions_hide_removed(db_session):
     add_txn(db_session, "big-removed", "900.00", removed=True)
     add_txn(db_session, "big-live", "900.00")

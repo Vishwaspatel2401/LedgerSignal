@@ -136,6 +136,9 @@ def list_recent_transactions(session: Session, limit: int = 50) -> list[dict]:
             "risk_score": float(rs.risk_score) if rs else None,
             "risk_summary": rs.risk_summary if rs else None,
             "ratio_to_average": _extract_ratio(rs.reasons) if rs else None,
+            # The rules' own words, so the dashboard can show what Claude's
+            # summary was written from, next to the summary.
+            "reasons": list(rs.reasons) if rs else [],
         }
         for txn, rs in rows
     ]

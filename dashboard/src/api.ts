@@ -1,4 +1,7 @@
-const BASE_URL = "http://localhost:8000";
+// The intelligence service (scores, summaries, questions) and the ingestion
+// service (Plaid). Set at build time; see .env.example.
+const BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
+const INGESTION_URL = import.meta.env.VITE_INGESTION_URL ?? "http://localhost:8080";
 
 export interface TransactionRow {
   plaid_transaction_id: string;
@@ -10,6 +13,7 @@ export interface TransactionRow {
   risk_score: number | null;
   risk_summary: string | null;
   ratio_to_average: number | null;
+  reasons: string[]; // the rules that fired, in their own words
 }
 
 export interface AccountRow {
@@ -25,6 +29,23 @@ export interface SummaryStats {
   spend_30d: number;
 }
 
+export interface LinkResult {
+  item_id: string;
+  sync_queued: boolean; // false: linked, but the first sync wasn't queued
+}
+
+async function postJSON<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`${new URL(url).pathname} failed: ${res.status} ${(await res.text()).trim()}`);
+  }
+  return res.json();
+}
+
 async function getJSON<T>(path: string): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`);
   if (!res.ok) {
@@ -37,16 +58,10 @@ export const api = {
   summary: () => getJSON<SummaryStats>("/summary"),
   accounts: () => getJSON<AccountRow[]>("/accounts"),
   transactions: (limit = 50) => getJSON<TransactionRow[]>(`/transactions?limit=${limit}`),
-  ask: async (question: string): Promise<string> => {
-    const res = await fetch(`${BASE_URL}/query`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question }),
-    });
-    if (!res.ok) {
-      throw new Error(`query failed: ${res.status}`);
-    }
-    const data = await res.json();
-    return data.answer;
-  },
+  ask: async (question: string): Promise<string> =>
+    (await postJSON<{ answer: string }>(`${BASE_URL}/query`, { question })).answer,
+  linkToken: async (): Promise<string> =>
+    (await postJSON<{ link_token: string }>(`${INGESTION_URL}/link/token`, {})).link_token,
+  exchange: (publicToken: string) =>
+    postJSON<LinkResult>(`${INGESTION_URL}/link/exchange`, { public_token: publicToken }),
 };

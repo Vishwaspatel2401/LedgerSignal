@@ -99,9 +99,26 @@ export function TransactionsView() {
               </div>
             )}
             <div style={{ borderTop: "1px solid var(--border)", marginTop: 10, paddingTop: 10 }}>
+              <p className="section-label" style={{ margin: "0 0 6px" }}>Claude's summary</p>
               <p className="muted" style={{ margin: 0, fontSize: 12 }}>
                 {selected.risk_summary ?? "No Claude summary yet for this transaction."}
               </p>
+            </div>
+            {/* What the summary was written from, so a reviewer can check it
+                says no more than the rules found (decision 66). */}
+            <div style={{ borderTop: "1px solid var(--border)", marginTop: 10, paddingTop: 10 }}>
+              <p className="section-label" style={{ margin: "0 0 6px" }}>Rules that fired</p>
+              {selected.risk_level === null ? (
+                <p className="muted" style={{ margin: 0, fontSize: 12 }}>Not scored yet.</p>
+              ) : selected.reasons.length === 0 ? (
+                <p className="muted" style={{ margin: 0, fontSize: 12 }}>None: nothing unusual found.</p>
+              ) : (
+                <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12 }}>
+                  {selected.reasons.map((reason) => (
+                    <li key={reason} style={{ marginBottom: 4 }}>{reason}</li>
+                  ))}
+                </ul>
+              )}
             </div>
           </div>
         </>

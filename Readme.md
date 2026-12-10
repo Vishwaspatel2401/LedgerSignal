@@ -7,7 +7,8 @@ service ingests and normalizes bank transactions and publishes them to Kafka; a 
 service consumes them, scores them against a rule engine, enriches them with Claude, and
 serves both a REST API and an MCP server over the results.
 
-Status: runs locally end to end. The dashboard is in progress and nothing is deployed yet.
+Status: runs locally end to end, from linking a bank in the dashboard to a scored, explained
+transaction. Nothing is deployed yet.
 
 ## Architecture
 
@@ -137,6 +138,9 @@ KAFKA_BROKERS=localhost:19092
 KAFKA_TOPIC=normalized-transactions
 ```
 
+Optional: `DASHBOARD_ORIGIN` (default `http://localhost:5173`), the one browser origin allowed to
+call the Link routes (decision 68).
+
 Create the Python environment from the lockfile, which pins every package with hashes:
 
 ```bash
@@ -182,7 +186,13 @@ cd dashboard && npm install && npm run dev
 Migrations are embedded in the Go binary and applied on startup, so there is no separate
 migration step.
 
-Seed data end to end:
+Link a bank from the dashboard: **Link account** opens Plaid Link; in Sandbox, pick any bank and
+sign in with Plaid's test login `user_good` / `pass_good`. The first sync is queued as soon as
+the bank is linked, so its transactions appear a few seconds later, scored. Open one on the
+Transactions page to see Claude's summary above the rules it was written from. Settings and
+details are in [dashboard/README.md](dashboard/README.md).
+
+Or seed data end to end without the browser:
 
 ```bash
 curl -XPOST localhost:8080/dev/sandbox-link
@@ -195,8 +205,8 @@ curl -XPOST "localhost:8080/dev/sync-transactions?item_id=<id from above>"
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/link/token` | Create a Plaid Link token for the frontend flow |
-| POST | `/link/exchange` | Exchange a public token, encrypt and store the access token |
+| POST | `/link/token` | Create a Plaid Link token for the dashboard |
+| POST | `/link/exchange` | Exchange a public token, encrypt and store the access token, queue the first sync |
 | POST | `/webhooks/plaid` | Plaid webhook receiver: signature verified, body capped at 64 KiB |
 | POST | `/dev/sandbox-link` | Link the built-in `user_good` Sandbox item |
 | POST | `/dev/sandbox-link/custom` | Link a Sandbox item seeded with caller-supplied transactions |
@@ -215,7 +225,7 @@ summarized past 10 a minute ([decision 63](docs/decisions.md)).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Liveness, plus the Claude circuit state and how many rows await a summary |
-| GET | `/transactions?limit=` | Recent transactions left-joined with their risk signal |
+| GET | `/transactions?limit=` | Recent transactions with their risk signal and the reasons for it |
 | GET | `/accounts` | Linked items with transaction counts |
 | GET | `/summary` | Account count, 7-day flagged counts, 30-day spend |
 | POST | `/query` | Natural-language question, answered via Claude tool use |
@@ -659,7 +669,10 @@ in CI they fail instead.
 - **The faithfulness check is pattern matching, and runs offline.** It's measured against
   hand-read summaries, but an unusual phrasing can still fool it. It checks saved runs; it doesn't
   stop an unfaithful summary from being stored. 2.5% of summaries in the last run had a fault.
-- **Not deployed, and the dashboard is unfinished.**
+- **No sign-in.** Every route is open to anyone who can reach the ports, and every linked bank
+  belongs to one demo user. CORS only stops other sites' pages from reading the Link routes'
+  replies (decision 68). Fine on a laptop, not on a public address.
+- **Not deployed.**
 
 ## Sandbox vs Production
 
@@ -701,7 +714,7 @@ Everything here runs against Plaid's Sandbox. Moving to Production would change:
 | Real-data evaluation: Berka replay, false-alarm rate on 1M transactions | Done |
 | Explanation faithfulness, measured against hand labels | Done |
 | CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
-| React dashboard | In progress |
+| React dashboard: Plaid Link, flagged transactions with their reasons | Done |
 | Oracle Cloud deployment | Not started |
 
 Redis was in an early design and was dropped: nothing here is slow enough to need a cache yet.
