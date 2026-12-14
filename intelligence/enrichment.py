@@ -13,8 +13,9 @@ This module makes one call and says what happened:
                  400 for this prompt). Retrying this row a few times may help;
                  the worker counts these and gives up at 3.
     UNAVAILABLE  Claude didn't answer usefully: timeout, connection error,
-                 429, 5xx/529, a bad key, or the circuit breaker is open. Not
-                 this row's fault, so it costs the row nothing: it waits.
+                 429, 5xx/529, a bad key, a spend limit, or the circuit
+                 breaker is open. Not this row's fault, so it costs the row
+                 nothing: it waits.
 
 How a call is bounded and what counts as an outage is in claude.py.
 """

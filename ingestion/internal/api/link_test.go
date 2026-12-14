@@ -119,6 +119,26 @@ func TestEveryLinkRouteStoresTheItemAndQueuesItsFirstSync(t *testing.T) {
 	}
 }
 
+// The item is stored by the time the sync is queued, so failing to queue it
+// isn't a failed link. The reply says so, and the dashboard tells the user.
+func TestLinkingStillSucceedsWhenTheFirstSyncCantBeQueued(t *testing.T) {
+	s := newLinkServer(t)
+	s.Syncs = failingRequester{}
+	rec := post(t, s.Routes(), "/link/exchange", "", `{"public_token":"public-sandbox-test"}`)
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if got["status"] != "linked" || got["sync_queued"] != false {
+		t.Fatalf("reply %v, want linked with sync_queued false", got)
+	}
+	var items int
+	s.DB.QueryRow(context.Background(), `SELECT count(*) FROM items WHERE item_id = 'item-linked'`).Scan(&items)
+	if items != 1 {
+		t.Fatalf("%d items stored, want 1", items)
+	}
+}
+
 // A script seeding an item waits for its data by syncing until some is
 // stored. The queue may have synced the item first, so "stored" has to count
 // what's there, not what this call added.

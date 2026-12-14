@@ -88,6 +88,8 @@ group them by area, so they aren't always in numeric order.
 | 68 | The dashboard links banks through Plaid Link: CORS for one origin on the Link routes only, and the first sync queued on link | Dashboard |
 | 69 | Every Claude call goes through one function, which always reports the result to the circuit breaker | Reliability |
 | 70 | The intelligence API answers one browser origin, and at most 200 rows a request | Security |
+| 71 | A Claude spend limit counts as an outage, recognised by its message | Reliability |
+| 72 | A tool request from Claude that isn't allowed gets an error saying what is | Claude |
 
 ---
 
@@ -1755,3 +1757,41 @@ still isn't sign-in: a program that isn't a browser ignores CORS (see Known limi
 
 **Revisit when:** there are users and sign-in, or a page needs more than 200 rows (then paging, not
 a higher limit).
+
+### 71. A Claude spend limit counts as an outage, recognised by its message
+
+**Decision:** A 402, or a 400 whose message says the spend limit is reached or the credit balance is
+too low, counts as Claude being unavailable. Summaries wait, and the circuit breaker slows the
+calls down, until there's money again.
+
+**Why:** Claude's API reports a spend limit you set yourself as a 400, the same status as a bad
+prompt. A bad prompt is the row's fault, so after 3 tries the row is left without a summary for
+good. With the limit reached, that would have happened to every waiting row, one batch after
+another, and raising the limit wouldn't have brought them back.
+
+**Trade-off:** Matching on a message is fragile. The spend limit's wording is documented; the credit
+balance's isn't. If either changes, rows are lost the old way, but the log now includes Claude's
+own message, so the reason is visible. Treating every 400 as an outage would be safer against
+that, but one truly bad prompt would then block every row behind it.
+
+**Revisit when:** the API gives these errors a type of their own.
+
+### 72. A tool request from Claude that isn't allowed gets an error saying what is
+
+**Decision:** `get_flagged_transactions` refuses an unknown risk level, or a limit outside 1 to 50,
+with a message naming what's allowed. The Ask page and the MCP server pass that message back, so
+the model can ask again. Any other failure is only reported as failed. Each tool call has its own database
+session.
+
+**Why:** The tool's schema asks Claude for valid values but doesn't force them, and the MCP server's
+clients don't see one.
+- `high` instead of `HIGH` returned an empty list, which reads as "nothing is flagged".
+- A limit of a million returned 645,000 characters, all sent back to Claude as paid input.
+- The tools in one question shared a session. Postgres refuses everything on a session after an
+  error, so one failed lookup failed the rest.
+
+**Trade-off:** Claude spends one of its 5 tool rounds on asking again. Quietly lowering the limit
+would save that, but then Claude would report 50 rows as if they were all of them.
+
+**Revisit when:** a question needs more than 50 rows. That's a job for a tool that counts or sums
+in SQL, not for a bigger limit.

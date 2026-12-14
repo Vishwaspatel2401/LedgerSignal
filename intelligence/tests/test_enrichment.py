@@ -66,6 +66,23 @@ def test_bad_request_is_unusable_not_an_outage(fake):
     assert fake.requests == 1  # 400s aren't retried
 
 
+@pytest.mark.parametrize("mode", ["spend_limit", "billing"])
+def test_running_out_of_money_is_an_outage_not_a_bad_row(fake, mode):
+    """Claude answers 400 when a spend limit is reached, like for a bad
+    prompt. Counted against the row, 3 of them lost its summary for good."""
+    fake.set_mode(mode)
+    enricher = make_enricher(fake)
+    for _ in range(3):
+        assert enricher.enrich(inp()).outcome is Outcome.UNAVAILABLE
+    assert enricher.breaker.state == OPEN
+
+
+def test_the_log_says_why_claude_refused(fake, caplog):
+    fake.set_mode("bad_request")
+    make_enricher(fake).enrich(inp())
+    assert "BadRequestError (400): fake invalid_request_error" in caplog.text
+
+
 @pytest.mark.parametrize("mode", ["rate_limited", "overloaded", "server_error"])
 def test_rate_limits_and_server_errors_are_unavailable_after_one_retry(fake, mode):
     fake.set_mode(mode)

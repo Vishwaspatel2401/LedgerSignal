@@ -9,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/plaid/plaid-go/v46/plaid"
 
 	"ledgersignal/ingestion/internal/crypto"
@@ -20,11 +19,6 @@ import (
 type DBPool interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-// NewPool opens a connection pool for a postgres:// URL.
-func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	return pgxpool.New(ctx, databaseURL)
 }
 
 // SaveItem stores an item's encrypted access token, or replaces it if the item

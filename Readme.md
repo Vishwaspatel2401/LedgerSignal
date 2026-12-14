@@ -674,8 +674,9 @@ in CI they fail instead.
   hand-read summaries, but an unusual phrasing can still fool it. It checks saved runs; it doesn't
   stop an unfaithful summary from being stored. 2.5% of summaries in the last run had a fault.
 - **No sign-in.** Every route is open to anyone who can reach the ports, and every linked bank
-  belongs to one demo user. CORS only stops other sites' pages from using the Link routes and the
-  intelligence API (decisions 68 and 70). Fine on a laptop, not on a public address.
+  belongs to one demo user. CORS stops other sites' pages from reading replies, and from asking
+  Claude questions (decisions 68 and 70), but they can still send requests to the ingestion
+  service. Fine on a laptop, not on a public address.
 - **Not deployed.**
 
 ## Sandbox vs Production

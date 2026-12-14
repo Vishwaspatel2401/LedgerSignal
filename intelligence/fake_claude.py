@@ -11,6 +11,8 @@ Modes:
     overloaded     529 overloaded_error
     server_error   500
     bad_request    400 invalid_request_error
+    spend_limit    400 too, with the message for a spend limit that's been reached
+    billing        402 billing_error
     slow:<secs>    wait, then answer like ok
     hang           wait 120s before answering (longer than any client timeout)
     refuse         close the connection without answering
@@ -28,7 +30,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MODES = {"ok", "malformed", "rate_limited", "overloaded", "server_error", "bad_request", "hang", "refuse"}
+MODES = {"ok", "malformed", "rate_limited", "overloaded", "server_error", "bad_request", "spend_limit", "billing",
+         "hang", "refuse"}
 
 
 class _Server(ThreadingHTTPServer):
@@ -136,6 +139,10 @@ class FakeClaude:
             handler._json(500, _error("api_error"))
         elif mode == "bad_request":
             handler._json(400, _error("invalid_request_error"))
+        elif mode == "spend_limit":
+            handler._json(400, _error("invalid_request_error", "You have reached your specified API usage limits."))
+        elif mode == "billing":
+            handler._json(402, _error("billing_error"))
         else:
             text = "Sorry, I can't produce JSON today." if mode == "malformed" else _summary(request)
             handler._json(200, {
@@ -149,8 +156,8 @@ class FakeClaude:
                 self.answered += 1
 
 
-def _error(kind: str) -> dict:
-    return {"type": "error", "error": {"type": kind, "message": f"fake {kind}"}}
+def _error(kind: str, message: str | None = None) -> dict:
+    return {"type": "error", "error": {"type": kind, "message": message or f"fake {kind}"}}
 
 
 def _summary(request: dict) -> str:

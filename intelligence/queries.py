@@ -77,16 +77,28 @@ def query_spending_by_category(
     }
 
 
+RISK_LEVELS = ("LOW", "MEDIUM", "HIGH")
+# The most rows one call returns. They go back to Claude as input, which is
+# paid for: a million-row request once came to 645,000 characters.
+MAX_FLAGGED = 50
+
+
 def get_flagged_transactions(
     session: Session, risk_level: str = "HIGH", limit: int = 20
 ) -> list[dict]:
-    """The most recent transactions at exactly the given risk level (LOW,
-    MEDIUM, or HIGH), newest first, joined with their transaction details."""
+    """The most recent transactions at exactly the given risk level, newest
+    first. The caller is an AI model, so a level or limit that isn't allowed
+    is an error that says what is: an empty list for "high" would read as
+    "nothing is flagged"."""
+    if risk_level not in RISK_LEVELS:
+        raise ValueError(f"risk_level must be one of {', '.join(RISK_LEVELS)}")
+    if not 1 <= limit <= MAX_FLAGGED:
+        raise ValueError(f"limit must be from 1 to {MAX_FLAGGED}")
     rows = (
         session.query(RiskSignal, Transaction)
         .join(Transaction, RiskSignal.plaid_transaction_id == Transaction.plaid_transaction_id)
         .filter(RiskSignal.risk_level == risk_level, is_live())
-        .order_by(RiskSignal.created_at.desc())
+        .order_by(Transaction.transaction_date.desc(), Transaction.id.desc())
         .limit(limit)
         .all()
     )
@@ -177,12 +189,14 @@ def get_summary_stats(session: Session) -> dict:
     rather than the frontend re-deriving them from a full transaction list."""
     account_count = session.query(func.count(Item.id)).scalar() or 0
 
+    # By when the transaction happened, not when it was scored: linking an
+    # account scores its whole history at once.
     seven_days_ago = date.today() - timedelta(days=7)
     flagged_7d = (
         session.query(RiskSignal.risk_level, func.count(RiskSignal.id))
         .join(Transaction, Transaction.plaid_transaction_id == RiskSignal.plaid_transaction_id)
         .filter(
-            RiskSignal.created_at >= seven_days_ago,
+            Transaction.transaction_date >= seven_days_ago,
             RiskSignal.risk_level.in_(["MEDIUM", "HIGH"]),
             is_live(),
         )
