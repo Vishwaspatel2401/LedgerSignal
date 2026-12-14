@@ -99,8 +99,11 @@ app.add_middleware(
 MAX_TRANSACTIONS = 200
 
 
+# The routes are plain `def`, not `async def`, because SQLAlchemy and the
+# Claude client block. FastAPI runs a plain function on its own threads, so
+# a slow question doesn't hold up the consumer or the other requests.
 @app.get("/health")
-async def health():
+def health():
     if consumer_error is not None:
         # 503 so a load balancer or orchestrator restarts the process, which
         # re-reads the uncommitted message from Kafka.
@@ -109,49 +112,39 @@ async def health():
             content={"status": "consumer_stopped", "error": repr(consumer_error)},
         )
 
-    def _backlog() -> int:
-        with SessionLocal() as session:
-            return backlog(session)
+    with SessionLocal() as session:
+        waiting = backlog(session)
 
     # Claude being down is not unhealthy: scoring still works. It's reported
     # so it's visible, not turned into a 503.
     return {
         "status": "ok",
         "claude_circuit": claude_breaker.state,
-        "awaiting_enrichment": await asyncio.to_thread(_backlog),
+        "awaiting_enrichment": waiting,
     }
 
 
 @app.get("/transactions")
-async def list_transactions(
+def list_transactions(
     limit: Annotated[int, Query(ge=1, le=MAX_TRANSACTIONS)] = 50,
     risk: Literal["flagged", "high"] | None = None,
 ):
     """risk=flagged gives only MEDIUM and HIGH rows, risk=high only HIGH;
     anything else, or a limit out of range, is a 422."""
-    def _run():
-        with SessionLocal() as session:
-            return queries.list_recent_transactions(session, limit, risk)
-
-    return await asyncio.to_thread(_run)
+    with SessionLocal() as session:
+        return queries.list_recent_transactions(session, limit, risk)
 
 
 @app.get("/accounts")
-async def list_accounts():
-    def _run():
-        with SessionLocal() as session:
-            return queries.list_accounts(session)
-
-    return await asyncio.to_thread(_run)
+def list_accounts():
+    with SessionLocal() as session:
+        return queries.list_accounts(session)
 
 
 @app.get("/summary")
-async def summary():
-    def _run():
-        with SessionLocal() as session:
-            return queries.get_summary_stats(session)
-
-    return await asyncio.to_thread(_run)
+def summary():
+    with SessionLocal() as session:
+        return queries.get_summary_stats(session)
 
 
 class QueryRequest(BaseModel):
@@ -163,15 +156,6 @@ class QueryResponse(BaseModel):
 
 
 @app.post("/query", response_model=QueryResponse)
-async def query(request: QueryRequest):
-    """The NL query interface — ask a plain-English question about risk
-    signals or spending, get a plain-English answer back. Runs the blocking
-    Claude + DB work on a separate thread via asyncio.to_thread, same reason
-    consumer.py does it for _process_event: this is a synchronous call
-    stack (anthropic's SDK, SQLAlchemy) inside an async server, and running
-    it inline would block every other request this server is handling."""
-    def _run() -> str:
-        return answer_question(SessionLocal, request.question)
-
-    answer = await asyncio.to_thread(_run)
-    return QueryResponse(answer=answer)
+def query(request: QueryRequest):
+    """The Ask page: a question in plain English, answered by Claude."""
+    return QueryResponse(answer=answer_question(SessionLocal, request.question))

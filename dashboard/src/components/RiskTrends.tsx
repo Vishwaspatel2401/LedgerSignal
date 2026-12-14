@@ -92,8 +92,6 @@ export function RiskTrends() {
       .text((r) => `${r.merchant_name}: ${r.ratio_to_average}x average`);
   }, [rows]);
 
-  if (error) return <p className="error-text">Couldn't reach the backend: {error}</p>;
-
   const plotted = rows.filter((r) => r.ratio_to_average !== null).length;
 
   return (
@@ -101,14 +99,20 @@ export function RiskTrends() {
       <div className="page-header">
         <h1 className="page-title">Risk trends</h1>
       </div>
-      <p className="muted" style={{ marginTop: -8, marginBottom: 14, fontSize: 12 }}>
-        How many times the account's own average each flagged amount was ({plotted} of the latest{" "}
-        {rows.length} transactions). The dashed lines are where the amount rule adds points; a
-        transaction is MEDIUM from 20 points and HIGH from 50, so a large amount alone is never HIGH.
-      </p>
-      <div className="card">
-        <svg ref={svgRef} width="100%" style={{ display: "block" }} />
-      </div>
+      {error ? (
+        <p className="error-text">Couldn't reach the backend: {error}</p>
+      ) : (
+        <>
+          <p className="muted" style={{ marginTop: -8, marginBottom: 14, fontSize: 12 }}>
+            How many times the account's own average each flagged amount was ({plotted} of the latest{" "}
+            {rows.length} transactions). The dashed lines are where the amount rule adds points; a
+            transaction is MEDIUM from 20 points and HIGH from 50, so a large amount alone is never HIGH.
+          </p>
+          <div className="card">
+            <svg ref={svgRef} width="100%" style={{ display: "block" }} />
+          </div>
+        </>
+      )}
     </div>
   );
 }

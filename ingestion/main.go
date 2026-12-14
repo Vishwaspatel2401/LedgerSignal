@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 
 	"ledgersignal/ingestion/internal/api"
@@ -18,7 +19,6 @@ import (
 	kafkaproducer "ledgersignal/ingestion/internal/kafka"
 	"ledgersignal/ingestion/internal/outbox"
 	"ledgersignal/ingestion/internal/plaidclient"
-	"ledgersignal/ingestion/internal/storage"
 	"ledgersignal/ingestion/internal/syncqueue"
 	"ledgersignal/ingestion/migrations"
 )
@@ -59,7 +59,7 @@ func main() {
 		plaidclient.UseServer(plaidClient, u)
 	}
 
-	db, err := storage.NewPool(context.Background(), os.Getenv("DATABASE_URL"))
+	db, err := pgxpool.New(context.Background(), os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal("failed to connect to postgres: ", err)
 	}
