@@ -44,7 +44,7 @@ the page reloads itself once more after 10 seconds.
 | Page | What it shows |
 |---|---|
 | Overview | Linked accounts, flags in the last 7 days, 30-day spend, latest transactions |
-| Transactions | The latest 50; click one for its score, Claude's summary and the rules that fired |
+| Transactions | The latest 50, or with **Flagged** / **High** the latest 50 at those levels however old; click one for its score, Claude's summary and the rules that fired |
 | Risk trends | Flags over time |
 | Ask | Questions answered by Claude from the database |
 | Accounts | Linked items and how many transactions each has |

@@ -130,6 +130,44 @@ def test_recent_transactions_carry_the_rules_reasons(db_session):
     assert rows["unscored"]["reasons"] == []
 
 
+def test_recent_transactions_filter_by_risk(db_session):
+    # A HIGH from months ago must still be found: the plain feed's latest
+    # rows are often all LOW, which is why the dashboard needs the filter.
+    old = TODAY - timedelta(days=90)
+    add_txn(db_session, "old-high", "1850.00", day=old)
+    add_txn(db_session, "old-high-removed", "1850.00", day=old, removed=True)
+    add_txn(db_session, "medium", "90.00", day=TODAY - timedelta(days=2))
+    add_txn(db_session, "low", "4.50")
+    add_txn(db_session, "unscored", "3.00")
+    for plaid_id, score, level in [("old-high", 55, "HIGH"), ("old-high-removed", 55, "HIGH"),
+                                   ("medium", 20, "MEDIUM"), ("low", 0, "LOW")]:
+        db_session.add(RiskSignal(plaid_transaction_id=plaid_id, risk_score=score,
+                                  risk_level=level, reasons=[]))
+    db_session.flush()
+
+    def ids(risk, limit=50):
+        return [r["plaid_transaction_id"]
+                for r in queries.list_recent_transactions(db_session, limit, risk)]
+
+    assert set(ids(None)) == {"old-high", "medium", "low", "unscored"}
+    assert ids("flagged") == ["medium", "old-high"]  # newest first
+    assert ids("high") == ["old-high"]
+    # The limit applies after the filter, so a flag isn't crowded out by LOW rows.
+    assert set(ids(None, limit=2)) == {"low", "unscored"}
+    assert ids("high", limit=1) == ["old-high"]
+
+
+def test_transactions_endpoint_rejects_an_unknown_risk_filter():
+    from fastapi.testclient import TestClient
+    from intelligence.main import app
+
+    # No lifespan (no `with`): the consumer isn't started, and a bad
+    # parameter is refused before any database work.
+    response = TestClient(app).get("/transactions", params={"risk": "LOW"})
+
+    assert response.status_code == 422
+
+
 def test_flagged_transactions_hide_removed(db_session):
     add_txn(db_session, "big-removed", "900.00", removed=True)
     add_txn(db_session, "big-live", "900.00")

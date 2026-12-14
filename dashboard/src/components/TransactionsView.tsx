@@ -1,16 +1,33 @@
 import { useEffect, useState } from "react";
-import { api, type TransactionRow } from "../api";
+import { api, type RiskFilter, type TransactionRow } from "../api";
 import { formatAmount } from "../format";
 import { RiskPill } from "./RiskPill";
 
+// The filters, and what each shows. Flagged rows can be months old, so
+// "Flagged" and "High" ask the API for them rather than filtering the latest
+// 50 here, which are often all LOW.
+const FILTERS: { label: string; risk: RiskFilter | undefined }[] = [
+  { label: "All", risk: undefined },
+  { label: "Flagged", risk: "flagged" },
+  { label: "High", risk: "high" },
+];
+
 export function TransactionsView() {
-  const [rows, setRows] = useState<TransactionRow[]>([]);
+  const [rows, setRows] = useState<TransactionRow[] | null>(null);
+  const [risk, setRisk] = useState<RiskFilter | undefined>(undefined);
   const [selected, setSelected] = useState<TransactionRow | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.transactions(50).then(setRows).catch((e) => setError(String(e)));
-  }, []);
+    let current = true; // ignore a slow reply once another filter is chosen
+    api
+      .transactions(50, risk)
+      .then((r) => current && setRows(r))
+      .catch((e) => current && setError(String(e)));
+    return () => {
+      current = false;
+    };
+  }, [risk]);
 
   if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
 
@@ -18,36 +35,61 @@ export function TransactionsView() {
     <div>
       <div className="page-header">
         <h1 className="page-title">Transactions</h1>
+        <div style={{ display: "flex", gap: 6 }} role="group" aria-label="Filter by risk">
+          {FILTERS.map((f) => (
+            <button
+              key={f.label}
+              className={f.risk === risk ? "btn btn-primary" : "btn"}
+              aria-pressed={f.risk === risk}
+              onClick={() => {
+                if (f.risk === risk) return;
+                setRows(null);
+                setRisk(f.risk);
+              }}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>Merchant</th>
-            <th>Category</th>
-            <th>Date</th>
-            <th>Amount</th>
-            <th>Risk</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr
-              key={r.plaid_transaction_id}
-              onClick={() => setSelected(r)}
-              style={{ cursor: "pointer" }}
-            >
-              <td>{r.merchant_name ?? "—"}</td>
-              <td className="muted">{r.category ?? "—"}</td>
-              <td className="mono muted">{r.transaction_date}</td>
-              <td className="mono">{formatAmount(r.amount)}</td>
-              <td>
-                <RiskPill level={r.risk_level} />
-              </td>
+      {rows === null && <p className="muted">Loading…</p>}
+      {rows?.length === 0 && (
+        <p className="muted">
+          {risk === undefined ? "No transactions yet. Link an account to start." : "Nothing flagged at this level."}
+        </p>
+      )}
+
+      {rows !== null && rows.length > 0 && (
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Merchant</th>
+              <th>Category</th>
+              <th>Date</th>
+              <th>Amount</th>
+              <th>Risk</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr
+                key={r.plaid_transaction_id}
+                onClick={() => setSelected(r)}
+                style={{ cursor: "pointer" }}
+              >
+                <td>{r.merchant_name ?? "—"}</td>
+                <td className="muted">{r.category ?? "—"}</td>
+                <td className="mono muted">{r.transaction_date}</td>
+                <td className="mono">{formatAmount(r.amount)}</td>
+                <td>
+                  <RiskPill level={r.risk_level} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
 
       {/* Fixed side panel, not an inline layout column — stays visible
           regardless of table length or window width, instead of getting

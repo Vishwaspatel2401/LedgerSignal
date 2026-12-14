@@ -111,16 +111,25 @@ def get_flagged_transactions(
     ]
 
 
-def list_recent_transactions(session: Session, limit: int = 50) -> list[dict]:
-    """Every recent transaction, LEFT JOINed with its risk signal — unlike
-    get_flagged_transactions, this includes LOW-risk and not-yet-scored rows
-    too, since a dashboard feed needs to show everything, not just what was
-    flagged."""
-    rows = (
+# The dashboard's filters: which risk levels each one shows.
+RISK_FILTERS = {"flagged": ("MEDIUM", "HIGH"), "high": ("HIGH",)}
+
+
+def list_recent_transactions(session: Session, limit: int = 50, risk: str | None = None) -> list[dict]:
+    """The most recent transactions with their risk signal. With no risk
+    filter that's every live row, LOW and not-yet-scored included, since a
+    feed shows everything. With "flagged" or "high" it's the most recent
+    rows at those levels, however old: the latest 50 rows are often all LOW,
+    which would hide every flag."""
+    query = (
         session.query(Transaction, RiskSignal)
         .outerjoin(RiskSignal, RiskSignal.plaid_transaction_id == Transaction.plaid_transaction_id)
         .filter(is_live())
-        .order_by(Transaction.transaction_date.desc())
+    )
+    if risk is not None:
+        query = query.filter(RiskSignal.risk_level.in_(RISK_FILTERS[risk]))
+    rows = (
+        query.order_by(Transaction.transaction_date.desc(), Transaction.id.desc())
         .limit(limit)
         .all()
     )
