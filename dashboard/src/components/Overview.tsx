@@ -16,12 +16,10 @@ export function Overview() {
       .then(([s, t]) => {
         setStats(s);
         setRows(t);
+        setError(null); // an earlier failed load is over
       })
       .catch((e) => setError(String(e)));
   }, [version]);
-
-  if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
-  if (!stats) return <p className="muted">Loading…</p>;
 
   return (
     <div>
@@ -29,29 +27,33 @@ export function Overview() {
         <h1 className="page-title">Overview</h1>
         <LinkButton onLinked={reload} />
       </div>
+      {error && <p className="error-text">Couldn't reach the backend: {error}</p>}
+      {!stats && !error && <p className="muted">Loading…</p>}
 
-      <div className="stat-grid">
-        <div className="stat-card">
-          <p className="stat-label">Linked accounts</p>
-          <p className="stat-value">{stats.account_count}</p>
+      {stats && (
+        <div className="stat-grid">
+          <div className="stat-card">
+            <p className="stat-label">Linked accounts</p>
+            <p className="stat-value">{stats.account_count}</p>
+          </div>
+          <div className="stat-card">
+            <p className="stat-label">Flagged, 7 days</p>
+            <p className="stat-value">
+              {stats.flagged_high_7d > 0 ? (
+                <span style={{ color: "var(--danger)" }}>{stats.flagged_high_7d} high</span>
+              ) : stats.flagged_medium_7d > 0 ? (
+                <span style={{ color: "var(--warning)" }}>{stats.flagged_medium_7d} medium</span>
+              ) : (
+                "0"
+              )}
+            </p>
+          </div>
+          <div className="stat-card">
+            <p className="stat-label">Spend, 30 days</p>
+            <p className="stat-value">{formatAmount(stats.spend_30d)}</p>
+          </div>
         </div>
-        <div className="stat-card">
-          <p className="stat-label">Flagged, 7 days</p>
-          <p className="stat-value">
-            {stats.flagged_high_7d > 0 ? (
-              <span style={{ color: "var(--danger)" }}>{stats.flagged_high_7d} high</span>
-            ) : stats.flagged_medium_7d > 0 ? (
-              <span style={{ color: "var(--warning)" }}>{stats.flagged_medium_7d} medium</span>
-            ) : (
-              "0"
-            )}
-          </p>
-        </div>
-        <div className="stat-card">
-          <p className="stat-label">Spend, 30 days</p>
-          <p className="stat-value">{formatAmount(stats.spend_30d)}</p>
-        </div>
-      </div>
+      )}
 
       <p className="section-label">Recent transactions</p>
       <table className="data-table">

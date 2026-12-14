@@ -195,44 +195,75 @@ func (s *Server) HandleCreateLinkToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// HandleExchangePublicToken finishes Plaid Link: the dashboard sends the
+// public token Link gave it, and the item is stored.
 func (s *Server) HandleExchangePublicToken(w http.ResponseWriter, r *http.Request) {
-	// An anonymous (inline) struct type, used just to describe the shape of the
-	// JSON body we expect: {"public_token": "..."}. The backtick text after the
-	// field is a "struct tag" telling the JSON decoder which JSON key maps to this field.
 	var body struct {
 		PublicToken string `json:"public_token"`
 	}
-	// json.NewDecoder(r.Body) reads the raw request body; .Decode(&body) parses it
-	// as JSON and fills our `body` struct. `&body` passes body's memory address so
-	// Decode can write into it directly.
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	s.linkItem(w, r, body.PublicToken, "exchange_public_token")
+}
 
-	// Grabbing the context once and reusing it below, instead of calling r.Context() repeatedly.
-	ctx := r.Context()
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, body.PublicToken)
+// HandleSandboxLink is a dev-only shortcut for the whole Link flow: Plaid's
+// Sandbox makes the public token a customer would have got from Link.
+func (s *Server) HandleSandboxLink(w http.ResponseWriter, r *http.Request) {
+	publicToken, err := plaidclient.CreateSandboxPublicToken(r.Context(), s.Plaid)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	s.linkItem(w, r, publicToken, "sandbox_shortcut")
+}
 
-	// []byte(accessToken) converts the string into a byte slice, since Encrypt works on bytes.
+// HandleCustomSandboxLink is HandleSandboxLink with the caller's own
+// transactions, for what the fixed `user_good` data has no examples of, such
+// as salary or gig income. They go through the real Plaid API and the same
+// path as any other item, unlike hand-written evaluation data.
+func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		StartingBalance float64                                `json:"starting_balance"`
+		Transactions    []plaidclient.CustomSandboxTransaction `json:"transactions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	if len(body.Transactions) == 0 {
+		http.Error(w, "transactions must not be empty", http.StatusBadRequest)
+		return
+	}
+	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(r.Context(), s.Plaid, body.StartingBalance, body.Transactions)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	s.linkItem(w, r, publicToken, "custom_sandbox_shortcut")
+}
+
+// linkItem is the half of linking every route above shares: swap the public
+// token for the access token, store that encrypted, queue the first sync and
+// answer. The access token is never logged and never sent back.
+func (s *Server) linkItem(w http.ResponseWriter, r *http.Request, publicToken, via string) {
+	ctx := r.Context()
+	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
 	if err != nil {
 		http.Error(w, "encryption failed", http.StatusInternalServerError)
 		return
 	}
-
-	// storage.SaveItem does the actual database write. Note: we never keep accessToken
-	// around after this point, and we never send it back in any response — only
-	// encryptedToken ever touches the database, and only item_id ever leaves this function.
 	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
 		http.Error(w, "failed to store item", http.StatusInternalServerError)
 		return
 	}
-	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "exchange_public_token"})
+	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": via})
 
 	// Sync it now rather than waiting for Plaid's first webhook, which can't
 	// reach a service running on a laptop. The request goes in the same
@@ -253,116 +284,17 @@ func (s *Server) HandleExchangePublicToken(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// HandleSandboxLink is a dev-only shortcut: it simulates an entire Link flow
-// server-side, then runs the exact same store-the-token logic as above.
-func (s *Server) HandleSandboxLink(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// Ask Plaid's Sandbox-only endpoint for a fake public_token, as if a user had
-	// just finished clicking through Plaid Link in a browser.
-	publicToken, err := plaidclient.CreateSandboxPublicToken(ctx, s.Plaid)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	// From here down, this is identical to HandleExchangePublicToken — same exchange,
-	// same encryption, same storage call — just starting from a Sandbox-generated
-	// public_token instead of one supplied by a real frontend.
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
-	if err != nil {
-		http.Error(w, "encryption failed", http.StatusInternalServerError)
-		return
-	}
-
-	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
-		http.Error(w, "failed to store item", http.StatusInternalServerError)
-		return
-	}
-	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "sandbox_shortcut"})
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"item_id": itemID,
-		"status":  "linked",
-	})
-}
-
-// HandleCustomSandboxLink is HandleSandboxLink's sibling for when the fixed
-// `user_good` Sandbox dataset isn't enough — e.g. testing salary/gig-income
-// detection, which the default Sandbox user has no examples of at all. The
-// caller supplies the exact transactions to seed (real merchant names,
-// amounts, dates); those flow through the real Plaid API and the same
-// exchange/encrypt/store path as every other linked item, unlike hand-written
-// synthetic eval data which never touches Plaid or this pipeline.
-func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	var body struct {
-		StartingBalance float64                                `json:"starting_balance"`
-		Transactions    []plaidclient.CustomSandboxTransaction `json:"transactions"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
-	}
-	if len(body.Transactions) == 0 {
-		http.Error(w, "transactions must not be empty", http.StatusBadRequest)
-		return
-	}
-
-	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(ctx, s.Plaid, body.StartingBalance, body.Transactions)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	// From here down, identical to HandleSandboxLink — same exchange, same
-	// encryption, same storage call.
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
-	if err != nil {
-		http.Error(w, "encryption failed", http.StatusInternalServerError)
-		return
-	}
-
-	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
-		http.Error(w, "failed to store item", http.StatusInternalServerError)
-		return
-	}
-	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "custom_sandbox_shortcut"})
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"item_id": itemID,
-		"status":  "linked",
-	})
-}
-
-// HandleSyncTransactions pulls transactions for a given item_id from Plaid,
-// normalizes each one, and stores it.
+// HandleSyncTransactions syncs one item now and answers when it's done: what
+// this sync changed, and how many transactions the item has stored. The two
+// differ when the queue's own sync got there first, so a script waiting for
+// Plaid to prepare an item's data should look at "stored".
 func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) {
-	// r.URL.Query() parses the URL's "?key=value" part; .Get("item_id") reads
-	// that specific parameter (empty string if it wasn't provided at all).
 	itemID := r.URL.Query().Get("item_id")
 	if itemID == "" {
 		http.Error(w, "item_id query param required", http.StatusBadRequest)
 		return
 	}
 
-	// All the real work now lives in SyncItemTransactions, shared with the
-	// worker pool — this handler is just the HTTP wrapper around it.
 	result, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, itemID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// GetAccessToken found no items row: the caller asked for an item
@@ -374,9 +306,17 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	stored, err := storage.CountTransactions(r.Context(), s.DB, itemID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(result)
+	json.NewEncoder(w).Encode(struct {
+		SyncResult
+		Stored int `json:"stored"`
+	}{result, stored})
 }
 
 // HandleWebhook is the real endpoint Plaid calls automatically — no curl, no

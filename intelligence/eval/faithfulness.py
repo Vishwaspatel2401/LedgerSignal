@@ -37,7 +37,8 @@ from decimal import Decimal
 from itertools import combinations
 from pathlib import Path
 
-from ..enrichment import MODEL, EnrichmentInput, Enricher, Outcome, build_prompt, make_client
+from ..claude import MODEL, make_client
+from ..enrichment import EnrichmentInput, Enricher, Outcome, build_prompt
 from ..risk_engine import (
     RISK_LEVEL_HIGH_THRESHOLD,
     RISK_LEVEL_MEDIUM_THRESHOLD,

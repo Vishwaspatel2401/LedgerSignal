@@ -101,7 +101,8 @@ intelligence/         Python service
   main.py             FastAPI app, consumer lifespan
   consumer.py         aiokafka consumer loop
   risk_engine.py      rule-based scoring
-  enrichment.py       one Claude call: summary + income classification, bounded
+  claude.py           the one way to call Claude: model, timeouts, what counts as an outage
+  enrichment.py       asks for one summary + income classification, and says if it's usable
   enrichment_worker.py  fills in summaries after scoring; --drain for backlogs
   circuit_breaker.py  stops calling Claude during an outage
   fake_claude.py      fake Claude API for tests and drills
@@ -159,7 +160,8 @@ ANTHROPIC_API_KEY=...
 ```
 
 Optional: `KAFKA_DLQ_TOPIC` (default `<KAFKA_TOPIC>.dlq`). Each service creates the
-topic it writes to on startup, so there's no topic setup step.
+topic it writes to on startup, so there's no topic setup step. `DASHBOARD_ORIGIN` works as in the
+ingestion service: this one answers a browser only from that origin (decision 70).
 
 Leaving `ANTHROPIC_API_KEY` unset is supported. Scoring works the same; rows simply wait
 for a summary. To fill in summaries later (after adding the key, after an outage, or after
@@ -209,9 +211,9 @@ curl -XPOST "localhost:8080/dev/sync-transactions?item_id=<id from above>"
 | POST | `/link/token` | Create a Plaid Link token for the dashboard |
 | POST | `/link/exchange` | Exchange a public token, encrypt and store the access token, queue the first sync |
 | POST | `/webhooks/plaid` | Plaid webhook receiver: signature verified, body capped at 64 KiB |
-| POST | `/dev/sandbox-link` | Link the built-in `user_good` Sandbox item |
-| POST | `/dev/sandbox-link/custom` | Link a Sandbox item seeded with caller-supplied transactions |
-| POST | `/dev/sync-transactions` | Pull, normalize and store an item's transactions, and queue their events |
+| POST | `/dev/sandbox-link` | Link the built-in `user_good` Sandbox item and queue its first sync |
+| POST | `/dev/sandbox-link/custom` | The same, with transactions the caller supplies |
+| POST | `/dev/sync-transactions` | Sync an item now; replies with what changed and how many transactions are `stored` |
 | POST | `/dev/set-webhook` | Point an item's webhook at a local tunnel |
 | POST | `/dev/fire-webhook` | Trigger a Sandbox webhook delivery |
 
@@ -226,7 +228,7 @@ summarized past 10 a minute ([decision 63](docs/decisions.md)).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Liveness, plus the Claude circuit state and how many rows await a summary |
-| GET | `/transactions?limit=&risk=` | Recent transactions with their risk signal and the reasons for it; `risk=flagged` (MEDIUM and HIGH) or `risk=high` reaches back to the most recent flags, however old |
+| GET | `/transactions?limit=&risk=` | Recent transactions with their risk signal and the reasons for it; `risk=flagged` (MEDIUM and HIGH) or `risk=high` reaches back to the most recent flags, however old; `limit` is 1 to 200 |
 | GET | `/accounts` | Linked items with transaction counts |
 | GET | `/summary` | Account count, 7-day flagged counts, 30-day spend |
 | POST | `/query` | Natural-language question, answered via Claude tool use |
@@ -617,8 +619,9 @@ and replay.
 Claude failures are tested through the real Anthropic SDK against `fake_claude.py`, a local
 HTTP server that can answer, hang, time out, return 429, 500 or 529, return non-JSON, or drop
 the connection. The tests check which failures count as an outage (they feed the circuit
-breaker and cost the row nothing) and which count against the row (retried 3 times), that an
-open breaker sends no requests at all, and that the queue survives redelivered messages and
+breaker and cost the row nothing) and which count against the row (retried 3 times), that a
+refused question on the Ask page can't leave the breaker stuck, that an open breaker sends no
+requests at all, and that the queue survives redelivered messages and
 re-scores without keeping a summary of out-of-date reasons.
 
 **Claude-down drill** (isolated database and topic, real Go and Python services, fake Claude):
@@ -671,8 +674,8 @@ in CI they fail instead.
   hand-read summaries, but an unusual phrasing can still fool it. It checks saved runs; it doesn't
   stop an unfaithful summary from being stored. 2.5% of summaries in the last run had a fault.
 - **No sign-in.** Every route is open to anyone who can reach the ports, and every linked bank
-  belongs to one demo user. CORS only stops other sites' pages from reading the Link routes'
-  replies (decision 68). Fine on a laptop, not on a public address.
+  belongs to one demo user. CORS only stops other sites' pages from using the Link routes and the
+  intelligence API (decisions 68 and 70). Fine on a laptop, not on a public address.
 - **Not deployed.**
 
 ## Sandbox vs Production

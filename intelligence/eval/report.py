@@ -257,8 +257,9 @@ def berka(run: Run) -> str:
     lines += ["", "## What this does and doesn't show", "",
               "- With no labels, this can't say whether a flag was right. It shows the cost side: how"
               " many alerts ordinary accounts produce.",
-              "- The amount rule averages money in and money out together. Monthly interest credits and"
-              " statement fees are tiny, so they pull the average down and make ordinary payments look large.",
+              "- Most flags are the amount rule on cash withdrawals and deposits. An amount is compared with"
+              " the same category and direction (decisions 59 and 60), but cash varies a lot from one visit to"
+              " the next, so an ordinary large withdrawal can still reach 3x the account's average.",
               "- Amounts are whole CZK in this copy of the data. Dates are real but, as with Plaid, there's"
               " no time of day, so velocity counts whole days.", ""]
     return "\n".join(lines)

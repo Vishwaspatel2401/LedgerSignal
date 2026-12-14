@@ -18,7 +18,8 @@ an outage says nothing about accuracy.
 from datetime import date
 from decimal import Decimal
 
-from ..enrichment import EnrichmentInput, Enricher, Outcome, make_client
+from ..claude import make_client
+from ..enrichment import EnrichmentInput, Enricher, Outcome
 from .labeled_examples import EXAMPLES, LabeledExample
 
 

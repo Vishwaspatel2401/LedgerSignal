@@ -16,8 +16,7 @@ This module makes one call and says what happened:
                  429, 5xx/529, a bad key, or the circuit breaker is open. Not
                  this row's fault, so it costs the row nothing: it waits.
 
-Calls are bounded: CLAUDE_TIMEOUT_SECONDS per attempt and one SDK retry.
-The SDK's defaults are a 10-minute timeout and 2 retries.
+How a call is bounded and what counts as an outage is in claude.py.
 """
 import json
 import logging
@@ -28,18 +27,12 @@ from enum import Enum
 
 import anthropic
 
-from . import config
+from . import claude
 from .circuit_breaker import CircuitBreaker
 
 logger = logging.getLogger(__name__)
 
-MODEL = "claude-haiku-4-5-20251001"
-
 INCOME_CATEGORIES = ["salary", "gig_income", "transfer", "refund", "other"]
-
-# HTTP statuses that mean "Claude (or our access to it) is down", not "this
-# request was bad": the breaker counts these.
-_UNAVAILABLE_STATUSES = {401, 403, 404, 408, 409, 429}
 
 
 class Outcome(Enum):
@@ -69,24 +62,6 @@ class EnrichmentResult:
     summary: str | None = None
     income_classification: str | None = None
     error: str | None = None
-
-
-# One breaker per process, shared by the enrichment worker and the NL query
-# endpoint: if one of them finds Claude down, the other stops waiting too.
-claude_breaker = CircuitBreaker()
-
-
-def make_client() -> anthropic.Anthropic | None:
-    """A Claude client with bounded timeouts, or None if no key is set.
-    ANTHROPIC_BASE_URL, if set, points it somewhere else (the fake Claude
-    server used in drills)."""
-    if not config.ANTHROPIC_API_KEY:
-        return None
-    return anthropic.Anthropic(
-        api_key=config.ANTHROPIC_API_KEY,
-        timeout=config.CLAUDE_TIMEOUT_SECONDS,
-        max_retries=1,
-    )
 
 
 def _strip_code_fence(text: str) -> str:
@@ -161,34 +136,23 @@ def parse_reply(text: str) -> tuple[str, str | None]:
 
 
 class Enricher:
-    def __init__(self, client: anthropic.Anthropic, breaker: CircuitBreaker = claude_breaker):
+    def __init__(self, client: anthropic.Anthropic, breaker: CircuitBreaker = claude.claude_breaker):
         self.client = client
         self.breaker = breaker
 
     def enrich(self, inp: EnrichmentInput) -> EnrichmentResult:
         """One enrichment attempt. Never raises."""
-        if not self.breaker.allow():
-            return EnrichmentResult(Outcome.UNAVAILABLE, error="circuit open")
-
         try:
-            response = self.client.messages.create(
-                model=MODEL,
+            response = claude.send(
+                self.client, self.breaker,
                 max_tokens=300,
                 messages=[{"role": "user", "content": build_prompt(inp)}],
             )
-        except anthropic.APIConnectionError as exc:  # includes timeouts
-            return self._unavailable(inp, exc)
+        except claude.Unavailable as exc:
+            return EnrichmentResult(Outcome.UNAVAILABLE, error=str(exc))
         except anthropic.APIStatusError as exc:
-            if exc.status_code in _UNAVAILABLE_STATUSES or exc.status_code >= 500:
-                return self._unavailable(inp, exc)
-            # Any other 4xx: this request was the problem, not Claude.
-            self.breaker.record_success()
-            return self._unusable(inp, exc)
-        except Exception as exc:  # anything unexpected: don't trust it, back off
-            return self._unavailable(inp, exc)
+            return self._unusable(inp, exc)  # this request was the problem, not Claude
 
-        # Claude answered, so it's up, whatever the answer looks like.
-        self.breaker.record_success()
         try:
             text = "".join(b.text for b in response.content if b.type == "text")
             summary, income = parse_reply(text)
@@ -196,19 +160,6 @@ class Enricher:
             return self._unusable(inp, exc)
         return EnrichmentResult(Outcome.OK, summary=summary, income_classification=income)
 
-    def _unavailable(self, inp: EnrichmentInput, exc: Exception) -> EnrichmentResult:
-        self.breaker.record_failure()
-        logger.warning(
-            "Claude unavailable for %s (breaker %s): %s",
-            inp.plaid_transaction_id, self.breaker.state, _describe(exc),
-        )
-        return EnrichmentResult(Outcome.UNAVAILABLE, error=_describe(exc))
-
     def _unusable(self, inp: EnrichmentInput, exc: Exception) -> EnrichmentResult:
-        logger.warning("unusable Claude answer for %s: %s", inp.plaid_transaction_id, _describe(exc))
-        return EnrichmentResult(Outcome.UNUSABLE, error=_describe(exc))
-
-
-def _describe(exc: Exception) -> str:
-    status = getattr(exc, "status_code", None)
-    return f"{type(exc).__name__}" + (f" ({status})" if status else "")
+        logger.warning("unusable Claude answer for %s: %s", inp.plaid_transaction_id, claude.describe(exc))
+        return EnrichmentResult(Outcome.UNUSABLE, error=claude.describe(exc))

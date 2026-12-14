@@ -86,6 +86,8 @@ group them by area, so they aren't always in numeric order.
 | 66 | Explanation faithfulness is checked against the rules' reasons, by pattern matching and by hand | Evaluation |
 | 67 | A new account's amount is compared with every account's, for the medium score only | Risk |
 | 68 | The dashboard links banks through Plaid Link: CORS for one origin on the Link routes only, and the first sync queued on link | Dashboard |
+| 69 | Every Claude call goes through one function, which always reports the result to the circuit breaker | Reliability |
+| 70 | The intelligence API answers one browser origin, and at most 200 rows a request | Security |
 
 ---
 
@@ -1692,6 +1694,7 @@ with it:
   headers.
 - The exchange queues the item's first sync in the durable queue (decision 64), instead of waiting
   for Plaid's first webhook. It still answers "linked" if that fails, with `sync_queued: false`.
+  The `/dev/sandbox-link` routes do the same: all three share one function.
 - Plaid's script is loaded from its CDN on the first click by a 70-line module, not through the
   `react-plaid-link` package.
 
@@ -1715,3 +1718,40 @@ the first Link opens about a second later than it would with the script on the p
 **Revisit when:** the service has users and sign-in (the link token's `client_user_id` should be
 the signed-in user, and the Link routes need auth), or it runs behind a public address that can
 receive webhooks.
+
+### 69. Every Claude call goes through one function, which always reports the result to the circuit breaker
+
+**Decision:** `intelligence/claude.py` holds the model name, the client and `send()`. The enrichment
+worker and the Ask page both call `send()`, which asks the breaker, makes the call, tells the
+breaker how it went, and raises either `Unavailable` (an outage) or the API's own error (Claude is
+up but refused this request).
+
+**Why:** Each caller used to do this itself, and the two versions disagreed. The Ask page raised a
+400 or 401 without telling the breaker. After an outage the breaker lets one trial call through
+and waits for its result, so if that trial was a refused question, the breaker waited for good:
+Ask and the summaries both stayed off until the service restarted, with Claude healthy. A rule
+like "every allowed call must report back" is only safe in one place.
+
+**Trade-off:** The two callers now share one definition of an outage. A bad key (401) makes Ask say
+Claude is unavailable, rather than showing a server error; the real reason is in the log.
+
+**Revisit when:** a caller needs a different model or a different idea of what an outage is.
+
+### 70. The intelligence API answers one browser origin, and at most 200 rows a request
+
+**Decision:** The Python API sends CORS headers to `DASHBOARD_ORIGIN` only, the rule the Go Link
+routes already had (decision 68), instead of to every origin. `limit` on `/transactions` must be 1
+to 200; anything else is a 422.
+
+**Why:** With `*`, any page open in the same browser could read the transactions, and could post
+questions to `/query`, each of which spends the Claude key. Not being able to read the reply isn't
+enough there, because running the question is what costs money. `/query` takes JSON, so the browser
+asks first and is refused, and FastAPI refuses a body sent without a JSON content type, which would
+skip that check. A test covers both. 200 is what the Risk trends page asks for; before, -1 was a
+500 and 100,000 returned every row.
+
+**Trade-off:** A dashboard on another address needs `DASHBOARD_ORIGIN` set on both services. This
+still isn't sign-in: a program that isn't a browser ignores CORS (see Known limitations).
+
+**Revisit when:** there are users and sign-in, or a page needs more than 200 rows (then paging, not
+a higher limit).

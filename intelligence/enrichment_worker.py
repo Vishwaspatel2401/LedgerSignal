@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
-from .enrichment import EnrichmentInput, Enricher, Outcome, make_client
+from .claude import make_client
+from .enrichment import EnrichmentInput, Enricher, Outcome
 from .models import RiskSignal, Transaction, is_live
 
 logger = logging.getLogger(__name__)

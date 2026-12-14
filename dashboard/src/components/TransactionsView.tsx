@@ -29,8 +29,6 @@ export function TransactionsView() {
     };
   }, [risk]);
 
-  if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
-
   return (
     <div>
       <div className="page-header">
@@ -44,6 +42,7 @@ export function TransactionsView() {
               onClick={() => {
                 if (f.risk === risk) return;
                 setRows(null);
+                setError(null);
                 setRisk(f.risk);
               }}
             >
@@ -53,7 +52,8 @@ export function TransactionsView() {
         </div>
       </div>
 
-      {rows === null && <p className="muted">Loading…</p>}
+      {error && <p className="error-text">Couldn't reach the backend: {error}</p>}
+      {rows === null && !error && <p className="muted">Loading…</p>}
       {rows?.length === 0 && (
         <p className="muted">
           {risk === undefined ? "No transactions yet. Link an account to start." : "Nothing flagged at this level."}

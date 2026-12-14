@@ -113,7 +113,7 @@ def sync_all_with_retry(accounts: list[dict], max_rounds: int = 8, wait_seconds:
         still_pending = []
         for acc in pending:
             resp = seedlib.post(f"/dev/sync-transactions?item_id={acc['item_id']}", {})
-            stored = resp.get("stored", 0)
+            stored = resp["stored"]
             if stored > 0:
                 acc["stored"] = stored
                 print(f"[round {round_num}] {acc['label']:14s} ready -> stored={stored}")

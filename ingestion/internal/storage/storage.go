@@ -218,6 +218,15 @@ func MarkTransactionRemoved(ctx context.Context, pool DBPool, plaidTransactionID
 	return rawPayload, true, nil
 }
 
+// CountTransactions returns how many live transactions an item has stored.
+func CountTransactions(ctx context.Context, pool DBPool, itemID string) (int, error) {
+	var n int
+	err := pool.QueryRow(ctx,
+		"SELECT count(*) FROM transactions WHERE item_id = $1 AND removed_at IS NULL", itemID,
+	).Scan(&n)
+	return n, err
+}
+
 // InsertOutboxEvent queues one event for the outbox relay to publish. Call it
 // inside the same database transaction as the change it describes: if that
 // transaction rolls back, the event disappears with it.

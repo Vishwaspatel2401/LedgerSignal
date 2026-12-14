@@ -36,14 +36,14 @@ export interface LinkResult {
   sync_queued: boolean; // false: linked, but the first sync wasn't queued
 }
 
-async function postJSON<T>(url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
+async function postJSON<T>(baseURL: string, path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${baseURL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    throw new Error(`${new URL(url).pathname} failed: ${res.status} ${(await res.text()).trim()}`);
+    throw new Error(`${path} failed: ${res.status} ${(await res.text()).trim()}`);
   }
   return res.json();
 }
@@ -63,9 +63,9 @@ export const api = {
   transactions: (limit = 50, risk?: RiskFilter) =>
     getJSON<TransactionRow[]>(`/transactions?limit=${limit}${risk ? `&risk=${risk}` : ""}`),
   ask: async (question: string): Promise<string> =>
-    (await postJSON<{ answer: string }>(`${BASE_URL}/query`, { question })).answer,
+    (await postJSON<{ answer: string }>(BASE_URL, "/query", { question })).answer,
   linkToken: async (): Promise<string> =>
-    (await postJSON<{ link_token: string }>(`${INGESTION_URL}/link/token`, {})).link_token,
+    (await postJSON<{ link_token: string }>(INGESTION_URL, "/link/token", {})).link_token,
   exchange: (publicToken: string) =>
-    postJSON<LinkResult>(`${INGESTION_URL}/link/exchange`, { public_token: publicToken }),
+    postJSON<LinkResult>(INGESTION_URL, "/link/exchange", { public_token: publicToken }),
 };

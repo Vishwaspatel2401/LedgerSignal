@@ -33,6 +33,10 @@ KAFKA_DLQ_REPLAY_GROUP_ID = os.environ.get("KAFKA_DLQ_REPLAY_GROUP_ID", "intelli
 # keeps working even before this is configured.
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 
+# Where the dashboard runs: the one browser origin allowed to call the API.
+# The Go service reads the same variable for its Link routes.
+DASHBOARD_ORIGIN = os.environ.get("DASHBOARD_ORIGIN", "http://localhost:5173")
+
 # Per-attempt limit on a Claude call. The SDK's default is 10 minutes. A
 # summary takes Haiku a second or two, so anything past this is an outage,
 # not a slow answer. Combined with one SDK retry, a dead Claude costs at
