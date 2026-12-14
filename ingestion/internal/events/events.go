@@ -10,11 +10,7 @@ import (
 )
 
 // NormalizedTransactionEvent is the message published to Kafka for every
-// transaction, per the architecture plan (README Section 9a). Field names
-// use explicit `json` tags so the wire format is snake_case, matching the
-// rest of the project's JSON — Go's default (no tags) would serialize
-// struct fields in CamelCase instead, which Python would then have to
-// special-case around.
+// change to a transaction.
 type NormalizedTransactionEvent struct {
 	SchemaVersion        int             `json:"schema_version"`
 	EventType            string          `json:"event_type"`

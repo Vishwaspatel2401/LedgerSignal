@@ -4,12 +4,8 @@
 // (decision 9), until the webhook drill showed forgeries using up the tokens
 // genuine webhooks needed.
 //
-// In-memory, not Redis-backed: correct for a single process. If this service
-// ever runs as multiple instances behind a load balancer, each instance
-// would have its own separate bucket, which defeats the point — that's the
-// point where this would need to move to the Redis instance already in the
-// stack (currently used only for caching), so every instance shares one
-// count instead of each enforcing its own limit independently.
+// It's kept in memory, so the limit is per process: two instances would each
+// allow the full rate (see Known limitations in the README).
 package ratelimit
 
 import (
@@ -23,10 +19,7 @@ import (
 // fixed clock boundaries) is what avoids the fixed-window problem of two
 // bursts landing back-to-back right at a window edge.
 type Bucket struct {
-	mu sync.Mutex // guards every field below — net/http runs each request
-	// on its own goroutine, so concurrent webhook deliveries could call
-	// Allow() at the same instant without this.
-
+	mu         sync.Mutex // guards the rest: webhooks arrive concurrently
 	tokens     float64
 	maxTokens  float64
 	refillRate float64 // tokens added per second

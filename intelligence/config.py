@@ -26,11 +26,8 @@ KAFKA_GROUP_ID = os.environ["KAFKA_GROUP_ID"]
 KAFKA_DLQ_TOPIC = os.environ.get("KAFKA_DLQ_TOPIC", f"{KAFKA_TOPIC}.dlq")
 KAFKA_DLQ_REPLAY_GROUP_ID = os.environ.get("KAFKA_DLQ_REPLAY_GROUP_ID", "intelligence-dlq-replay")
 
-# Phase 6 — Claude-powered enrichment (risk summaries, income classification).
-# Read with .get, not os.environ[...]: an empty/missing key shouldn't crash
-# the whole service on startup — enrichment.py checks for it and skips
-# enrichment gracefully instead, so the rule-based scoring path (Phase 5)
-# keeps working even before this is configured.
+# Optional: without it, transactions are still scored and their rows wait for
+# a summary.
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 
 # Where the dashboard runs: the one browser origin allowed to call the API.

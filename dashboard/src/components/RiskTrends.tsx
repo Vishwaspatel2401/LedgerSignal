@@ -3,9 +3,9 @@ import * as d3 from "d3";
 import { api, type TransactionRow } from "../api";
 
 const COLOR: Record<string, string> = {
-  LOW: "#15803d",
-  MEDIUM: "#b45309",
-  HIGH: "#b91c1c",
+  LOW: "var(--success)",
+  MEDIUM: "var(--warning)",
+  HIGH: "var(--danger)",
 };
 
 export function RiskTrends() {
@@ -92,7 +92,7 @@ export function RiskTrends() {
       .text((r) => `${r.merchant_name}: ${r.ratio_to_average}x average`);
   }, [rows]);
 
-  if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
+  if (error) return <p className="error-text">Couldn't reach the backend: {error}</p>;
 
   const plotted = rows.filter((r) => r.ratio_to_average !== null).length;
 

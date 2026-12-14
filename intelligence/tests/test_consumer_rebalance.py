@@ -5,7 +5,7 @@ up, a rolling deploy, one instance restarting. While it's in progress, Kafka
 rejects offset commits. The consumer used to treat that as fatal, so one
 instance joining stopped the others, their leaving caused another rebalance,
 and every instance went down. The full Berka replay hit exactly that: all
-three instances dead after 4,136 of 1,056,320 transactions (docs/bugs.md).
+three instances dead after 4,136 of 1,056,320 transactions (decision 58).
 
 Here one consumer is busy committing message by message when a second one
 joins its group. Both must still be running at the end, and every message

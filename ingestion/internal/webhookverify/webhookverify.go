@@ -1,9 +1,7 @@
-// Package webhookverify implements Plaid's documented webhook verification
-// algorithm (https://plaid.com/docs/api/webhooks/webhook-verification/) —
-// the fix for the gap logged in docs/caveats.md: until now, HandleWebhook
-// trusted every incoming request, meaning anyone who found the (ngrok)
-// webhook URL could POST a fake SYNC_UPDATES_AVAILABLE payload and trigger
-// a real, expensive sync.
+// Package webhookverify checks that a webhook really came from Plaid, following
+// https://plaid.com/docs/api/webhooks/webhook-verification/. Without it, anyone
+// who found the webhook URL could post a fake SYNC_UPDATES_AVAILABLE and make
+// the service sync.
 //
 // Two independent checks matter here, not one:
 //  1. The Plaid-Verification header is itself a JWT, signed by Plaid with a
@@ -13,11 +11,6 @@
 //     request body's hash. This proves the BODY wasn't altered in transit —
 //     a valid header alone says nothing about whether the payload attached
 //     to it is the one Plaid actually sent.
-//
-// Deliberately its own package (matching crypto/storage/worker's "one
-// concern per package" pattern) rather than living inside internal/api —
-// this doesn't know about HTTP handlers or the worker pool, only "is this
-// header+body combination genuinely from Plaid."
 package webhookverify
 
 import (
@@ -77,9 +70,9 @@ type keyLookup struct {
 }
 
 // Verify returns nil if rawBody + verificationHeader together prove this
-// request genuinely came from Plaid, unaltered. Any non-nil error means
-// "reject this webhook" — the caller shouldn't try to distinguish between
-// error types, just refuse to process the request either way.
+// request genuinely came from Plaid, unaltered. Any error means don't process
+// it; one that wraps ErrKeyUnavailable means it couldn't be checked, so ask
+// Plaid to send it again.
 func Verify(ctx context.Context, fetchKey KeyFetcher, verificationHeader string, rawBody []byte) error {
 	if verificationHeader == "" {
 		return errors.New("missing Plaid-Verification header")

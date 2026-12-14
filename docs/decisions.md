@@ -1,8 +1,8 @@
 # Design decisions
 
 The choices that shaped LedgerSignal, what each one costs, and when it should be revisited.
-Newest decisions are added as they're made. Bugs and their fixes live in `bugs.md`; known
-limits of things that work today live in `caveats.md`.
+Newest decisions are added as they're made. Known limits of things that work today are in the
+[README](../Readme.md#known-limitations).
 
 Each entry has the same parts:
 
@@ -477,8 +477,8 @@ available on the runner.
 
 Required approvals are set to 0.
 
-**Why:** A broken build reached `main` once, because the full test suite wasn't run before merging
-(see `bugs.md`). With this rule, a red build can't be merged at all. Squash merging keeps one commit
+**Why:** A broken build reached `main` once, because the full test suite wasn't run before merging.
+With this rule, a red build can't be merged at all. Squash merging keeps one commit
 per change.
 
 **Trade-off:**
@@ -623,7 +623,7 @@ versions tested locally. Database URLs name the driver: `postgresql+psycopg2://`
 `postgresql://`.
 
 **Why:** CI installed SQLAlchemy 2.1 while the laptop had 2.0. In 2.1 a bare `postgresql://` URL
-means the `psycopg` (v3) driver, which isn't installed, so CI failed on import (see `bugs.md`).
+means the `psycopg` (v3) driver, which isn't installed, so CI failed on import.
 - Pinning makes CI test exactly what runs locally.
 - An explicit driver means the URL can't change meaning in a future SQLAlchemy release.
 
@@ -890,7 +890,7 @@ The pending ID is in `removed`, and the posted transaction is in `added` with
 **Trade-off:**
 - The Sandbox dynamic user never produces `modified`, so modified handling is still only tested against the scripted fake.
 - The recording is a snapshot. If Plaid changes its responses later, this test won't notice until someone re-records.
-- Sandbox's timing is unreliable (see `bugs.md`), so recording sometimes needs a retried refresh. The tool handles that.
+- Sandbox's timing is unreliable, so recording sometimes needs a retried refresh. The tool handles that.
 
 **Revisit when:** Production or Development access is available. Then record a real bank's
 history through the same tool.
@@ -951,8 +951,8 @@ which keeps per-account order.
 
 **Why:** kafka-go's default is `RequireNone`: fire-and-forget, so `WriteMessages` returns nil
 without knowing whether the broker kept anything. The relay marks rows published as soon as the
-publish returns nil, so nil has to mean "Kafka has it". I found this while building the outbox (see
-`bugs.md`). It was also true before: a "successful" publish never guaranteed anything.
+publish returns nil, so nil has to mean "Kafka has it". I found this while building the outbox.
+It was also true before: a "successful" publish never guaranteed anything.
 
 **Trade-off:** each publish waits for a round trip to the broker. The relay sends 100 events per
 call, so this costs little.
@@ -994,8 +994,8 @@ queue is just a column on `risk_signals`, with a partial index on the rows still
 - The rule score is saved before Claude is even contacted, so it can't be lost to a crash during the call.
 - No database connection is held open while waiting for Claude.
 - A queue in Postgres, not a second Kafka topic: the state that matters ("does this row have a current summary?") is already in the row, and the worker can see when it changes.
-- A redelivered message keeps an existing summary if the score, level and reasons are unchanged. Before, it overwrote the summary with NULL whenever enrichment was skipped (see `bugs.md`).
-- `--drain` runs the same worker by hand for backlogs: after an outage, after adding an API key, or after `rescore`.
+- A redelivered message keeps an existing summary if the score, level and reasons are unchanged. Before, it overwrote the summary with NULL whenever enrichment was skipped.
+- `python -m intelligence.enrichment_worker` runs the same worker by hand for backlogs: after an outage, after adding an API key, or after `rescore`.
 
 **Trade-off:**
 - Summaries arrive a few seconds after the score, not with it.

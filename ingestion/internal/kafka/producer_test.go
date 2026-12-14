@@ -70,7 +70,7 @@ func TestPublish_RoundTrips(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := producer.Publish(ctx, event); err != nil {
+	if err := publishEvent(ctx, producer, event); err != nil {
 		t.Fatalf("Publish returned an error: %v", err)
 	}
 
@@ -85,6 +85,16 @@ func TestPublish_RoundTrips(t *testing.T) {
 	if found.Amount != event.Amount {
 		t.Errorf("expected amount %q, got %q", event.Amount, found.Amount)
 	}
+}
+
+// publishEvent sends one event the way the outbox relay does: encoded, and
+// keyed by account.
+func publishEvent(ctx context.Context, p *Producer, event events.NormalizedTransactionEvent) error {
+	value, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	return p.PublishRecords(ctx, []Record{{Key: []byte(event.AccountID), Value: value}})
 }
 
 // TestPublish_SameAccountAlwaysSamePartition publishes several events for the
@@ -109,7 +119,7 @@ func TestPublish_SameAccountAlwaysSamePartition(t *testing.T) {
 			Amount:             "1.00",
 			Timestamp:          time.Now().UTC(),
 		}
-		if err := producer.Publish(ctx, event); err != nil {
+		if err := publishEvent(ctx, producer, event); err != nil {
 			t.Fatalf("Publish %d returned an error: %v", i, err)
 		}
 	}

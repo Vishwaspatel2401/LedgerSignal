@@ -6,9 +6,8 @@ its actual false-positive and true-positive rate.
 
 Why 30 separate accounts instead of a few big ones: Plaid Sandbox custom
 users silently sample large submissions back down to roughly 50-80
-transactions per account regardless of how many are submitted (see
-docs/caveats.md) — so real volume has to come from account count, not
-per-account size.
+transactions per account however many are submitted, so real volume has
+to come from more accounts, not bigger ones.
 
 Composition:
   - 8 "salaried" accounts  - biweekly salary + regular bills/spending
@@ -68,7 +67,7 @@ def build_mixed(months_back: int) -> list[dict]:
 
 
 def build_anomaly_account() -> tuple[list[dict], list[dict]]:
-    # 3-month baseline, not 12 - proven (docs/caveats.md) to keep every
+    # 3-month baseline, not 12: small enough to keep every
     # injected anomaly intact instead of risking Plaid sampling one away.
     extra, ground_truth = seedlib.build_anomalies()
     txns = seedlib.build_baseline_spending(3) + seedlib.build_salary(3) + extra

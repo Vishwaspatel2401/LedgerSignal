@@ -3,7 +3,7 @@ import { api, type SummaryStats, type TransactionRow } from "../api";
 import { formatAmount } from "../format";
 import { useReload } from "../useReload";
 import { LinkButton } from "./LinkButton";
-import { RiskPill } from "./RiskPill";
+import { TransactionsTable } from "./TransactionsTable";
 
 export function Overview() {
   const [stats, setStats] = useState<SummaryStats | null>(null);
@@ -56,30 +56,7 @@ export function Overview() {
       )}
 
       <p className="section-label">Recent transactions</p>
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>Merchant</th>
-            <th>Category</th>
-            <th>Date</th>
-            <th>Amount</th>
-            <th>Risk</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.plaid_transaction_id}>
-              <td>{r.merchant_name ?? "—"}</td>
-              <td className="muted">{r.category ?? "—"}</td>
-              <td className="mono muted">{r.transaction_date}</td>
-              <td className="mono">{formatAmount(r.amount)}</td>
-              <td>
-                <RiskPill level={r.risk_level} />
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <TransactionsTable rows={rows} />
     </div>
   );
 }

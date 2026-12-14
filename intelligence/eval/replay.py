@@ -324,7 +324,6 @@ def score_with_service(url, topic: str, expected: int, instances: int) -> dict:
     return {"seconds": time.monotonic() - started, "instances": instances, "logs": str(log_dir)}
 
 
-
 def consumer_stopped(port: int) -> bool:
     """True if the instance on this port reports its consumer has stopped.
     An instance that isn't answering yet (still starting) counts as fine:
@@ -336,6 +335,7 @@ def consumer_stopped(port: int) -> bool:
         return exc.code == 503
     except OSError:
         return False
+
 
 if __name__ == "__main__":
     main()

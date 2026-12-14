@@ -1,5 +1,4 @@
-"""Ground-truth labels for the income-classification evaluation suite
-(README Section 8a: "Categorization Evaluation Suite").
+"""Labels for the income-classification check (run_eval.py).
 
 Two sources, kept explicitly distinct — never blur them into one number
 without saying so:

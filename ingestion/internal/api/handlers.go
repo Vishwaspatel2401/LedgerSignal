@@ -1,7 +1,5 @@
-// Package api contains the HTTP layer — every route handler LedgerSignal's ingestion
-// service exposes. This layer stays "thin" on purpose: it reads requests, calls into
-// plaidclient/storage/crypto to do the real work, and writes responses. No SQL, no
-// direct Plaid SDK calls live here.
+// Package api is the HTTP layer: handlers read the request, call plaidclient,
+// storage and syncqueue to do the work, and write the reply.
 package api
 
 import (
@@ -29,16 +27,14 @@ import (
 	"ledgersignal/ingestion/internal/webhookverify"
 )
 
-// Server holds every dependency our handlers need to do their job.
-// Instead of global variables that any function could reach into from anywhere,
-// each handler gets these through this one struct — this is "dependency injection."
+// Server holds what the handlers need. There's no Kafka producer: a sync
+// writes its events to the outbox table, and the outbox relay publishes them
+// (decision 45).
 type Server struct {
-	Plaid *plaid.APIClient // the configured Plaid client
-	DB    *pgxpool.Pool    // the Postgres connection pool
-	Syncs SyncRequester    // where HandleWebhook records that an item needs a sync
-	Audit *audit.Logger    // persistent log of security-relevant events
-	// No Kafka producer: handlers never publish. A sync writes its events to
-	// the outbox table, and the outbox relay publishes them (decision 45).
+	Plaid *plaid.APIClient
+	DB    *pgxpool.Pool
+	Syncs SyncRequester // where HandleWebhook records that an item needs a sync
+	Audit *audit.Logger // persistent log of security-relevant events
 
 	keyLookups *ratelimit.Bucket // limits calls to Plaid for key IDs not yet cached
 	rejections *rejectionAudit   // audit rows for rejected webhooks, summarized in a flood
@@ -87,13 +83,7 @@ type SyncRequester interface {
 	Request(ctx context.Context, itemID string) (added bool, err error)
 }
 
-// NewServer is a "constructor" — a function whose only job is building a Server
-// with its dependencies already filled in, so callers never build one by hand.
 func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequester, auditLogger *audit.Logger) *Server {
-	// &Server{...} creates a Server struct and immediately takes its address (&),
-	// returning a pointer. We return a pointer so every handler method below shares
-	// the exact same Server instance (and therefore the same DB pool/Plaid client),
-	// rather than each accidentally getting its own separate copy.
 	s := &Server{Plaid: plaidClient, DB: db, Syncs: syncs, Audit: auditLogger, DashboardOrigin: DefaultDashboardOrigin}
 	s.keyLookups = ratelimit.NewBucket(keyLookupBurst, keyLookupPerSecond)
 	s.rejections = newRejectionAudit(auditLogger.Log)
@@ -101,10 +91,7 @@ func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequest
 	return s
 }
 
-// fetchWebhookVerificationKey adapts plaidclient.GetWebhookVerificationKey
-// (which needs s.Plaid) to webhookverify.KeyFetcher's plain function shape —
-// this method value (s.fetchWebhookVerificationKey, no parentheses) is what
-// gets passed into webhookverify.Verify below.
+// fetchWebhookVerificationKey is the webhookverify.KeyFetcher that asks Plaid.
 //
 // Only key IDs missing from webhookverify's cache get here, so this is where
 // lookups are limited. It also decides what a failure means: Plaid saying
@@ -136,9 +123,7 @@ func buildTransactionEvent(txn plaid.Transaction, eventType string) (events.Norm
 		return events.NormalizedTransactionEvent{}, err
 	}
 
-	// The event's timestamp is the transaction's own date, not "when this
-	// event was published" — Python needs to know when the financial event
-	// actually happened, not when Go happened to process it.
+	// The day the transaction happened, not the time this event was made.
 	transactionDate, err := time.Parse("2006-01-02", txn.GetDate())
 	if err != nil {
 		return events.NormalizedTransactionEvent{}, err
@@ -172,27 +157,15 @@ func buildTransactionEvent(txn plaid.Transaction, eventType string) (events.Norm
 	}, nil
 }
 
-// (s *Server) before the function name makes this a "method" — a function attached
-// to Server, callable as `srv.HandleCreateLinkToken(...)`. `s` is how the method refers
-// to the specific Server instance it was called on (here, giving it access to s.Plaid).
+// HandleCreateLinkToken gives the dashboard the token that opens Plaid Link.
 func (s *Server) HandleCreateLinkToken(w http.ResponseWriter, r *http.Request) {
-	// r.Context() gives us the request's context.Context — used for cancellation/timeouts,
-	// passed down into every downstream call so they all share the same request lifecycle.
 	linkToken, err := plaidclient.CreateLinkToken(r.Context(), s.Plaid)
 	if err != nil {
-		// http.Error writes an error message plus an HTTP status code to the response,
-		// then we `return` immediately so no further code in this function runs.
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-
-	// Tell the client the response body will be JSON.
 	w.Header().Set("Content-Type", "application/json")
-	// json.NewEncoder(w) writes JSON directly to the response writer `w`.
-	// map[string]string{...} builds a small JSON object with one key, "link_token".
-	json.NewEncoder(w).Encode(map[string]string{
-		"link_token": linkToken,
-	})
+	json.NewEncoder(w).Encode(map[string]string{"link_token": linkToken})
 }
 
 // HandleExchangePublicToken finishes Plaid Link: the dashboard sends the
@@ -319,18 +292,13 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 	}{result, stored})
 }
 
-// HandleWebhook is the real endpoint Plaid calls automatically — no curl, no
-// manual trigger. It's intentionally tiny: verify it's genuinely from Plaid,
-// parse just enough of the payload to know what happened, hand off any real
-// work to the worker pool, and respond fast. Plaid expects webhook receivers
-// to acknowledge quickly; slow or blocking work here would risk Plaid
-// treating the delivery as failed and retrying it unnecessarily.
+// HandleWebhook receives Plaid's webhooks. It checks the signature, records in
+// Postgres that the item needs a sync, and answers; the queue's workers do the
+// sync. Plaid stops waiting after 10 seconds and sends it again.
 func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
-	// Read the raw bytes ourselves, rather than json.NewDecoder(r.Body)
-	// straight away — webhookverify.Verify needs the exact raw body to hash
-	// and compare against the verification JWT's own claim. MaxBytesReader
-	// stops reading at maxWebhookBody, so an oversized body costs 64 KiB,
-	// not whatever the sender chose.
+	// The raw bytes, because the signature covers their hash. MaxBytesReader
+	// stops reading at maxWebhookBody, so an oversized body costs 64 KiB, not
+	// whatever the sender chose.
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -346,10 +314,9 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := webhookverify.Verify(ctx, s.fetchWebhookVerificationKey, r.Header.Get("Plaid-Verification"), rawBody); err != nil {
-		// The reason is logged and audited, not returned to the caller —
-		// telling a forger exactly which check failed would just help them
-		// craft a better forgery. In a flood, only the first few per minute
-		// are written in full (see rejectionAudit).
+		// The reason is logged and audited, not sent back: telling a forger
+		// which check failed would help them. In a flood, only the first few per
+		// minute are written in full (see rejectionAudit).
 		auditCtx, cancelAudit := context.WithTimeout(r.Context(), s.auditTimeout)
 		written := s.rejections.log(auditCtx, map[string]any{"reason": err.Error(), "remote_addr": r.RemoteAddr})
 		cancelAudit()
@@ -366,10 +333,6 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// We only care about three fields out of everything Plaid might send, so
-	// we decode into a small anonymous struct with just those — any other
-	// fields in the JSON body (there are more, depending on webhook_type) are
-	// simply ignored by the decoder rather than causing an error.
 	var payload struct {
 		WebhookType string `json:"webhook_type"`
 		WebhookCode string `json:"webhook_code"`
@@ -380,10 +343,8 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Plaid sends many different webhook_type/webhook_code combinations (item
-	// errors, auth events, etc.) — for now we only act on the one that means
-	// "new transaction data is ready to sync." Everything else is acknowledged
-	// with a 200 and otherwise ignored; we're not handling those cases yet.
+	// Other webhooks (item errors, for example) are acknowledged and ignored
+	// for now; see Known limitations in the README.
 	sync := "not_needed"
 	if payload.WebhookType == "TRANSACTIONS" && payload.WebhookCode == "SYNC_UPDATES_AVAILABLE" {
 		// Written to Postgres before we answer, so once Plaid has its 200
@@ -417,9 +378,8 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// HandleSetWebhook is a dev-only endpoint that tells Plaid where to send
-// webhooks for a given item — needed once, so Plaid's real servers know our
-// (temporary, ngrok-tunneled) public URL.
+// HandleSetWebhook is dev-only: it tells Plaid where to send an item's
+// webhooks, such as an ngrok tunnel to this machine.
 func (s *Server) HandleSetWebhook(w http.ResponseWriter, r *http.Request) {
 	itemID := r.URL.Query().Get("item_id")
 	if itemID == "" {
@@ -436,8 +396,6 @@ func (s *Server) HandleSetWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	// The access_token never leaves this function — it's fetched, used, and
-	// discarded, same discipline as every other handler that touches it.
 	accessToken, err := storage.GetAccessToken(ctx, s.DB, itemID)
 	if err != nil {
 		http.Error(w, "failed to get access token: "+err.Error(), http.StatusInternalServerError)
@@ -452,10 +410,8 @@ func (s *Server) HandleSetWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// HandleFireWebhook is a dev-only endpoint that asks Plaid to actually send a
-// real webhook for a given item — from Plaid's own servers, to whatever URL
-// was set via HandleSetWebhook. This is the real end-to-end test: unlike our
-// earlier synthetic curl payloads, this webhook genuinely comes from Plaid.
+// HandleFireWebhook is dev-only: it makes Plaid send a real webhook for an item
+// to the URL set with HandleSetWebhook, to test delivery end to end.
 func (s *Server) HandleFireWebhook(w http.ResponseWriter, r *http.Request) {
 	itemID := r.URL.Query().Get("item_id")
 	if itemID == "" {

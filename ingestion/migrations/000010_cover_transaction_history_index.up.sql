@@ -4,7 +4,7 @@
 -- category and removed_at. Rows are written in date order for all accounts,
 -- so one account's history is spread over as many table pages as it has
 -- rows: 626 page reads for a 675-transaction Berka account, and 4 ms a score
--- against 1 ms on short IEEE-CIS histories (see docs/bugs.md, decision 57).
+-- against 1 ms on short IEEE-CIS histories (see decision 57).
 --
 -- INCLUDE stores those three columns in the index itself, so the rules are
 -- answered from the index alone (an index-only scan): 11 page reads.

@@ -1,33 +1,24 @@
-// Package kafka wraps every direct interaction with the Kafka/Redpanda
-// producer client. Same pattern as plaidclient and storage: nothing outside
-// this package imports segmentio/kafka-go directly.
+// Package kafka publishes to Kafka (Redpanda) and creates the event topic.
 package kafka
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"strconv"
 	"time"
 
 	kafkago "github.com/segmentio/kafka-go"
-
-	"ledgersignal/ingestion/internal/events"
 )
 
-// Producer publishes NormalizedTransactionEvents to one Kafka topic.
+// Producer publishes the outbox's events to one Kafka topic.
 type Producer struct {
 	writer *kafkago.Writer
 }
 
-// NewProducer builds a Producer connected to the given broker address(es)
-// (e.g. "localhost:19092" — Redpanda's external listener), publishing to the
-// given topic. The Hash balancer means messages with the same Key always land
-// on the same partition — that's what "partitioned by account_id" actually
-// requires: without an explicit balancer, kafka-go defaults to round-robin,
-// which would scatter one account's events across every partition instead of
-// keeping them ordered together.
+// NewProducer builds a Producer for one topic. The Hash balancer sends messages
+// with the same key to the same partition, which keeps one account's events in
+// order; kafka-go's default is round-robin, which would scatter them.
 func NewProducer(brokerAddr, topic string) *Producer {
 	return &Producer{
 		writer: &kafkago.Writer{
@@ -41,30 +32,14 @@ func NewProducer(brokerAddr, topic string) *Producer {
 			// up to 100 at once, but a small batch (one new transaction)
 			// would still wait the full second without this.
 			BatchTimeout: 10 * time.Millisecond,
-			// Wait until the broker has written the message before Publish
-			// returns. kafka-go's default is RequireNone (fire-and-forget):
+			// Wait until the broker has written the messages before
+			// PublishRecords returns. kafka-go's default is RequireNone (fire-and-forget):
 			// WriteMessages "succeeds" without knowing whether the broker
 			// kept anything. The outbox relay marks rows published as soon
 			// as this returns nil, so nil has to mean "Kafka has it".
 			RequiredAcks: kafkago.RequireAll,
 		},
 	}
-}
-
-// Publish sends one event to the topic, using AccountID as the partition key.
-func (p *Producer) Publish(ctx context.Context, event events.NormalizedTransactionEvent) error {
-	value, err := json.Marshal(event)
-	if err != nil {
-		return err
-	}
-
-	return p.writer.WriteMessages(ctx, kafkago.Message{
-		// Key determines the partition (via the Hash balancer above) — every
-		// event for this account_id will always be routed to the same
-		// partition, giving per-account ordering.
-		Key:   []byte(event.AccountID),
-		Value: value,
-	})
 }
 
 // Record is one already-encoded Kafka message: the outbox stores events
@@ -129,8 +104,7 @@ func EnsureTopic(brokerAddr, topic string, partitions int) error {
 	return nil
 }
 
-// Close releases the writer's underlying connections. Should be called once,
-// on program shutdown — mirrors how the DB pool is closed in main().
+// Close releases the producer's connections.
 func (p *Producer) Close() error {
 	return p.writer.Close()
 }

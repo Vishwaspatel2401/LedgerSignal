@@ -1,17 +1,12 @@
-"""Phase 6 — the natural-language query interface (README's last Phase 6
-piece, alongside enrichment and the MCP server).
+"""The Ask page: a question in plain English, answered by Claude from the
+database.
 
-This deliberately doesn't let Claude write its own SQL against Postgres —
-that's a real prompt-injection/accuracy risk (a hallucinated query could read
-or touch anything). Instead, Claude picks from the exact same three safe,
-parameterized functions in queries.py that the MCP server exposes: it can
-only ever do what those functions already allow, nothing more. Same
-guardrail, two different front doors (HTTP here, MCP there).
+Claude never writes SQL, which could read or change anything. It picks from
+the same three read-only functions in queries.py that the MCP server offers,
+and can do nothing else.
 
-The flow is the standard "tool use" loop: ask Claude the question with a list
-of tools it may call; if it asks to call one, run the real Python function
-and hand the result back; repeat until it answers in plain English instead
-of asking for another tool call.
+The flow is the usual tool-use loop: send the question and the tools; if
+Claude asks for one, run it and send the result back; repeat until it answers.
 """
 import logging
 from datetime import date

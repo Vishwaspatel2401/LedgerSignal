@@ -16,7 +16,7 @@ import (
 
 // maxSyncRestarts caps how many times one sync starts over because Plaid's
 // data changed mid-pagination. If it keeps happening, give up and let the
-// worker pool retry later with backoff instead of looping forever.
+// sync queue retry later with backoff instead of looping forever.
 const maxSyncRestarts = 3
 
 // maxCursorRaces caps how many times one sync starts over because another
@@ -62,7 +62,7 @@ type pageFetcher func(ctx context.Context, cursor string) (plaidclient.SyncPage,
 // cursor, the rows and the events always commit together or not at all.
 //
 // If anything fails before the commit, nothing was written and the cursor
-// hasn't moved, so the worker pool's retry fetches the same changes again.
+// hasn't moved, so the sync queue's retry fetches the same changes again.
 func SyncItemTransactions(ctx context.Context, plaidClient *plaid.APIClient, db *pgxpool.Pool, itemID string) (SyncResult, error) {
 	accessToken, err := storage.GetAccessToken(ctx, db, itemID)
 	if err != nil {

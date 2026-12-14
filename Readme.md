@@ -103,7 +103,7 @@ intelligence/         Python service
   risk_engine.py      rule-based scoring
   claude.py           the one way to call Claude: model, timeouts, what counts as an outage
   enrichment.py       asks for one summary + income classification, and says if it's usable
-  enrichment_worker.py  fills in summaries after scoring; --drain for backlogs
+  enrichment_worker.py  fills in summaries after scoring; run by hand for backlogs
   circuit_breaker.py  stops calling Claude during an outage
   fake_claude.py      fake Claude API for tests and drills
   nl_query.py         natural-language query via Claude tool use
@@ -113,7 +113,7 @@ intelligence/         Python service
   eval/               income-classification and explanation-faithfulness checks; real-data replay (IEEE-CIS, Berka)
 
 dashboard/            React 19 + Vite + d3
-docs/                 design notes, bug log, caveats, project plan
+docs/                 design decisions, with their trade-offs
   results/            generated evaluation reports
 ```
 
@@ -168,7 +168,7 @@ for a summary. To fill in summaries later (after adding the key, after an outage
 `rescore` cleared some):
 
 ```bash
-intelligence/venv/bin/python -m intelligence.enrichment_worker --drain
+intelligence/venv/bin/python -m intelligence.enrichment_worker
 ```
 
 Run the three processes:
