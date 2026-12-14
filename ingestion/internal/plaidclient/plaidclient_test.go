@@ -275,6 +275,40 @@ func TestCreateSandboxPublicTokenForUser_SendsUsernameOverride(t *testing.T) {
 	}
 }
 
+// Plaid takes a custom user's account as JSON in the password field, and
+// makes up its own transactions if it can't read it, so a mistake in the
+// shape wouldn't show up as an error.
+func TestCreateCustomSandboxPublicToken_SendsTheAccountAsThePassword(t *testing.T) {
+	var body struct {
+		InstitutionID string `json:"institution_id"`
+		Options       struct {
+			Username string `json:"override_username"`
+			Password string `json:"override_password"`
+		} `json:"options"`
+	}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"public_token":"public-sandbox-custom","request_id":"req-1"}`))
+	})
+
+	token, err := CreateCustomSandboxPublicToken(context.Background(), client, 3800, []CustomSandboxTransaction{
+		{DateTransacted: "2026-11-01", DatePosted: "2026-11-02", Amount: -1200.5, Description: "Acme Payroll"},
+	})
+	if err != nil || token != "public-sandbox-custom" {
+		t.Fatalf("token %q, error %v", token, err)
+	}
+	if body.InstitutionID != "ins_109508" || body.Options.Username != "user_custom" {
+		t.Errorf("institution %q, username %q", body.InstitutionID, body.Options.Username)
+	}
+	want := `{"override_accounts":[{"meta":{"name":"Custom Checking"},"starting_balance":3800,"subtype":"checking",` +
+		`"transactions":[{"date_transacted":"2026-11-01","date_posted":"2026-11-02","amount":-1200.5,"description":"Acme Payroll"}],` +
+		`"type":"depository"}]}`
+	if body.Options.Password != want {
+		t.Errorf("account sent as\n%s\nwant\n%s", body.Options.Password, want)
+	}
+}
+
 func TestRefreshTransactions_SendsAccessToken(t *testing.T) {
 	var gotPath string
 	var gotBody map[string]interface{}

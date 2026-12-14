@@ -18,14 +18,21 @@ MODEL = "claude-haiku-4-5-20251001"
 
 # HTTP statuses that mean "Claude (or our access to it) is down", not "this
 # request was bad".
-_UNAVAILABLE_STATUSES = {401, 403, 404, 408, 409, 429}
+_UNAVAILABLE_STATUSES = {401, 402, 403, 404, 408, 409, 429}
+
+# Running out of money is an outage too, but Claude reports it as a 400, the
+# status for a bad request, so only the message tells them apart. The first is
+# documented, for a spend limit set in the Console (API docs, "Rate limits");
+# the second, for a prepaid balance, isn't. If the wording changes, describe()
+# still puts the message in the log.
+_OUT_OF_MONEY = ("You have reached your specified", "Your credit balance is too low")
 
 claude_breaker = CircuitBreaker()
 
 
 class Unavailable(Exception):
     """Claude couldn't be asked, or didn't answer: an outage, a timeout, a
-    bad key, or the circuit breaker is open."""
+    bad key, a spend limit, or the circuit breaker is open."""
 
 
 def make_client() -> anthropic.Anthropic | None:
@@ -57,7 +64,7 @@ def send(client: anthropic.Anthropic, breaker: CircuitBreaker, **request) -> ant
     try:
         response = client.messages.create(model=MODEL, **request)
     except Exception as exc:
-        if isinstance(exc, anthropic.APIStatusError) and not _is_outage(exc.status_code):
+        if isinstance(exc, anthropic.APIStatusError) and not _is_outage(exc):
             breaker.record_success()  # it answered, so it's up
             raise
         # An outage, or something unexpected: don't trust it, back off.
@@ -68,10 +75,24 @@ def send(client: anthropic.Anthropic, breaker: CircuitBreaker, **request) -> ant
     return response
 
 
-def _is_outage(status: int) -> bool:
-    return status in _UNAVAILABLE_STATUSES or status >= 500
+def _is_outage(exc: anthropic.APIStatusError) -> bool:
+    return (
+        exc.status_code in _UNAVAILABLE_STATUSES
+        or exc.status_code >= 500
+        or _api_message(exc).startswith(_OUT_OF_MONEY)
+    )
+
+
+def _api_message(exc: anthropic.APIStatusError) -> str:
+    """What Claude said was wrong, or "" if the reply wasn't its usual JSON."""
+    error = exc.body.get("error") if isinstance(exc.body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return message if isinstance(message, str) else ""
 
 
 def describe(exc: Exception) -> str:
-    status = getattr(exc, "status_code", None)
-    return type(exc).__name__ + (f" ({status})" if status else "")
+    """One line for the log."""
+    if not isinstance(exc, anthropic.APIStatusError):
+        return type(exc).__name__
+    message = _api_message(exc)
+    return f"{type(exc).__name__} ({exc.status_code})" + (f": {message}" if message else "")

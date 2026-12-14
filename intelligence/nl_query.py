@@ -9,6 +9,8 @@ The flow is the usual tool-use loop: send the question and the tools; if
 Claude asks for one, run it and send the result back; repeat until it answers.
 """
 import logging
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import date
 
 import anthropic
@@ -63,8 +65,8 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "risk_level": {"type": "string", "enum": ["LOW", "MEDIUM", "HIGH"]},
-                "limit": {"type": "integer"},
+                "risk_level": {"type": "string", "enum": list(queries.RISK_LEVELS)},
+                "limit": {"type": "integer", "minimum": 1, "maximum": queries.MAX_FLAGGED},
             },
             "required": [],
         },
@@ -96,10 +98,14 @@ def _run_tool(session: Session, name: str, tool_input: dict) -> dict | list | No
     raise ValueError(f"unknown tool: {name}")
 
 
-def answer_question(session: Session, question: str) -> str:
+def answer_question(session_factory: Callable[[], AbstractContextManager[Session]], question: str) -> str:
     """Runs the ask-Claude / maybe-call-a-tool / ask-again loop until Claude
     replies with plain text instead of another tool request, or the round
-    cap is hit. Returns a plain-English answer either way."""
+    cap is hit. Returns a plain-English answer either way.
+
+    Each tool call gets its own session. After an error Postgres refuses
+    everything else on that session, so one failed lookup would fail the ones
+    after it too. It also means no connection is held while Claude thinks."""
     client = claude.make_client()
     if client is None:
         return "The NL query interface needs ANTHROPIC_API_KEY set in intelligence/.env."
@@ -138,7 +144,13 @@ def answer_question(session: Session, question: str) -> str:
             if block.type != "tool_use":
                 continue
             try:
-                result = _run_tool(session, block.name, block.input)
+                with session_factory() as session:
+                    result = _run_tool(session, block.name, block.input)
+            except ValueError as exc:
+                # Something wrong with what Claude asked for. Tell it what, so
+                # it can ask again.
+                logger.warning("tool call refused: %s(%s): %s", block.name, block.input, exc)
+                result = {"error": str(exc)}
             except Exception:
                 logger.exception("tool call failed: %s(%s)", block.name, block.input)
                 result = {"error": f"{block.name} failed"}

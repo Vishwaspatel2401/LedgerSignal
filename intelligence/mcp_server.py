@@ -8,14 +8,30 @@ to it over stdio. To try it by hand:
 
 .mcp.json in the repository root registers it with Claude Code.
 """
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from sqlalchemy.orm import Session
 
 from . import queries
 from .db import SessionLocal
 
 mcp = MCPServer("ledgersignal")
+
+
+@contextmanager
+def _session() -> Iterator[Session]:
+    """A session for one tool call. A ValueError means the client asked for
+    something that isn't allowed; the library only passes its message on if
+    it's a ToolError, and hides any other."""
+    with SessionLocal() as session:
+        try:
+            yield session
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()
@@ -27,7 +43,7 @@ def get_transaction_risk_summary(plaid_transaction_id: str) -> dict:
     Args:
         plaid_transaction_id: the transaction's Plaid transaction ID.
     """
-    with SessionLocal() as session:
+    with _session() as session:
         result = queries.get_transaction_risk_summary(session, plaid_transaction_id)
         return result or {"error": f"no risk signal found for {plaid_transaction_id}"}
 
@@ -44,7 +60,7 @@ def query_spending_by_category(
         start_date: optional start date, as YYYY-MM-DD.
         end_date: optional end date, as YYYY-MM-DD.
     """
-    with SessionLocal() as session:
+    with _session() as session:
         parsed_start = date.fromisoformat(start_date) if start_date else None
         parsed_end = date.fromisoformat(end_date) if end_date else None
         return queries.query_spending_by_category(session, category, parsed_start, parsed_end)
@@ -56,9 +72,9 @@ def get_flagged_transactions(risk_level: str = "HIGH", limit: int = 20) -> list[
 
     Args:
         risk_level: exactly "LOW", "MEDIUM", or "HIGH".
-        limit: maximum number of transactions to return.
+        limit: maximum number of transactions to return, from 1 to 50.
     """
-    with SessionLocal() as session:
+    with _session() as session:
         return queries.get_flagged_transactions(session, risk_level, limit)
 
 

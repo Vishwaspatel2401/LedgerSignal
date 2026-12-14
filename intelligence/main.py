@@ -171,8 +171,7 @@ async def query(request: QueryRequest):
     stack (anthropic's SDK, SQLAlchemy) inside an async server, and running
     it inline would block every other request this server is handling."""
     def _run() -> str:
-        with SessionLocal() as session:
-            return answer_question(session, request.question)
+        return answer_question(SessionLocal, request.question)
 
     answer = await asyncio.to_thread(_run)
     return QueryResponse(answer=answer)
