@@ -9,7 +9,7 @@
 #     --generate-hashes -o intelligence/requirements.lock
 #
 # (An unpinned sqlalchemy once let CI install 2.1, whose default Postgres
-# driver differs from 2.0's; see docs/bugs.md.)
+# driver differs from 2.0's.)
 fastapi==0.141.1
 uvicorn[standard]==0.52.4
 sqlalchemy==2.0.52

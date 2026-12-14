@@ -9,10 +9,14 @@ export function Accounts() {
   const [version, reload] = useReload();
 
   useEffect(() => {
-    api.accounts().then(setRows).catch((e) => setError(String(e)));
+    api
+      .accounts()
+      .then((r) => {
+        setRows(r);
+        setError(null); // an earlier failed load is over
+      })
+      .catch((e) => setError(String(e)));
   }, [version]);
-
-  if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
 
   return (
     <div>
@@ -20,6 +24,7 @@ export function Accounts() {
         <h1 className="page-title">Accounts</h1>
         <LinkButton onLinked={reload} />
       </div>
+      {error && <p className="error-text">Couldn't reach the backend: {error}</p>}
       <table className="data-table">
         <thead>
           <tr>

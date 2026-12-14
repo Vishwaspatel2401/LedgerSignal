@@ -1,8 +1,5 @@
-"""SQLAlchemy ORM models — per the project's own tech stack decision (README
-Section 4: "SQLAlchemy — ORM layer for this service's DB access"), the Python
-side deliberately uses an ORM here, unlike Go's raw-SQL approach — a real,
-per-service choice matching the polyglot architecture's own rationale
-(matching language/tool strengths to workload, not using one style everywhere).
+"""SQLAlchemy models. Go's migrations create these tables; the classes here
+only map them.
 """
 import uuid
 
@@ -87,10 +84,7 @@ class RiskSignal(Base):
     risk_score = Column(Numeric(5, 2), nullable=False)
     risk_level = Column(String, nullable=False)
     reasons = Column(JSONB, nullable=False, default=list)
-    # Phase 6 additions — populated by enrichment.py's Claude call, alongside
-    # (not instead of) the rule engine's score/level/reasons above. Nullable
-    # because rows scored before Phase 6 shipped won't have these until
-    # they're re-enriched.
+    # Claude's, added by the enrichment worker after scoring; NULL until then.
     risk_summary = Column(String)
     income_classification = Column(String)
     # Migration 000008. The enrichment worker's queue: NULL enriched_at means

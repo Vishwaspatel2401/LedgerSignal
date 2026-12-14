@@ -26,7 +26,8 @@ Set at build time, from the environment or a `.env.local` file ([.env.example](.
 | `VITE_INGESTION_URL` | `http://localhost:8080` | The ingestion service: Plaid Link tokens and the exchange |
 
 If the dashboard runs anywhere other than `http://localhost:5173`, set `DASHBOARD_ORIGIN` on the
-ingestion service to its address too: the Link routes only answer that one browser origin.
+ingestion service and the intelligence service to its address too: each answers a browser only from
+that one origin.
 
 ## Linking an account
 
@@ -45,6 +46,6 @@ the page reloads itself once more after 10 seconds.
 |---|---|
 | Overview | Linked accounts, flags in the last 7 days, 30-day spend, latest transactions |
 | Transactions | The latest 50, or with **Flagged** / **High** the latest 50 at those levels however old; click one for its score, Claude's summary and the rules that fired |
-| Risk trends | Flags over time |
+| Risk trends | How many times the account's average each flagged amount was, over time |
 | Ask | Questions answered by Claude from the database |
 | Accounts | Linked items and how many transactions each has |

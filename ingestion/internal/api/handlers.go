@@ -1,7 +1,5 @@
-// Package api contains the HTTP layer — every route handler LedgerSignal's ingestion
-// service exposes. This layer stays "thin" on purpose: it reads requests, calls into
-// plaidclient/storage/crypto to do the real work, and writes responses. No SQL, no
-// direct Plaid SDK calls live here.
+// Package api is the HTTP layer: handlers read the request, call plaidclient,
+// storage and syncqueue to do the work, and write the reply.
 package api
 
 import (
@@ -29,16 +27,14 @@ import (
 	"ledgersignal/ingestion/internal/webhookverify"
 )
 
-// Server holds every dependency our handlers need to do their job.
-// Instead of global variables that any function could reach into from anywhere,
-// each handler gets these through this one struct — this is "dependency injection."
+// Server holds what the handlers need. There's no Kafka producer: a sync
+// writes its events to the outbox table, and the outbox relay publishes them
+// (decision 45).
 type Server struct {
-	Plaid *plaid.APIClient // the configured Plaid client
-	DB    *pgxpool.Pool    // the Postgres connection pool
-	Syncs SyncRequester    // where HandleWebhook records that an item needs a sync
-	Audit *audit.Logger    // persistent log of security-relevant events
-	// No Kafka producer: handlers never publish. A sync writes its events to
-	// the outbox table, and the outbox relay publishes them (decision 45).
+	Plaid *plaid.APIClient
+	DB    *pgxpool.Pool
+	Syncs SyncRequester // where HandleWebhook records that an item needs a sync
+	Audit *audit.Logger // persistent log of security-relevant events
 
 	keyLookups *ratelimit.Bucket // limits calls to Plaid for key IDs not yet cached
 	rejections *rejectionAudit   // audit rows for rejected webhooks, summarized in a flood
@@ -87,13 +83,7 @@ type SyncRequester interface {
 	Request(ctx context.Context, itemID string) (added bool, err error)
 }
 
-// NewServer is a "constructor" — a function whose only job is building a Server
-// with its dependencies already filled in, so callers never build one by hand.
 func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequester, auditLogger *audit.Logger) *Server {
-	// &Server{...} creates a Server struct and immediately takes its address (&),
-	// returning a pointer. We return a pointer so every handler method below shares
-	// the exact same Server instance (and therefore the same DB pool/Plaid client),
-	// rather than each accidentally getting its own separate copy.
 	s := &Server{Plaid: plaidClient, DB: db, Syncs: syncs, Audit: auditLogger, DashboardOrigin: DefaultDashboardOrigin}
 	s.keyLookups = ratelimit.NewBucket(keyLookupBurst, keyLookupPerSecond)
 	s.rejections = newRejectionAudit(auditLogger.Log)
@@ -101,10 +91,7 @@ func NewServer(plaidClient *plaid.APIClient, db *pgxpool.Pool, syncs SyncRequest
 	return s
 }
 
-// fetchWebhookVerificationKey adapts plaidclient.GetWebhookVerificationKey
-// (which needs s.Plaid) to webhookverify.KeyFetcher's plain function shape —
-// this method value (s.fetchWebhookVerificationKey, no parentheses) is what
-// gets passed into webhookverify.Verify below.
+// fetchWebhookVerificationKey is the webhookverify.KeyFetcher that asks Plaid.
 //
 // Only key IDs missing from webhookverify's cache get here, so this is where
 // lookups are limited. It also decides what a failure means: Plaid saying
@@ -136,9 +123,7 @@ func buildTransactionEvent(txn plaid.Transaction, eventType string) (events.Norm
 		return events.NormalizedTransactionEvent{}, err
 	}
 
-	// The event's timestamp is the transaction's own date, not "when this
-	// event was published" — Python needs to know when the financial event
-	// actually happened, not when Go happened to process it.
+	// The day the transaction happened, not the time this event was made.
 	transactionDate, err := time.Parse("2006-01-02", txn.GetDate())
 	if err != nil {
 		return events.NormalizedTransactionEvent{}, err
@@ -172,67 +157,86 @@ func buildTransactionEvent(txn plaid.Transaction, eventType string) (events.Norm
 	}, nil
 }
 
-// (s *Server) before the function name makes this a "method" — a function attached
-// to Server, callable as `srv.HandleCreateLinkToken(...)`. `s` is how the method refers
-// to the specific Server instance it was called on (here, giving it access to s.Plaid).
+// HandleCreateLinkToken gives the dashboard the token that opens Plaid Link.
 func (s *Server) HandleCreateLinkToken(w http.ResponseWriter, r *http.Request) {
-	// r.Context() gives us the request's context.Context — used for cancellation/timeouts,
-	// passed down into every downstream call so they all share the same request lifecycle.
 	linkToken, err := plaidclient.CreateLinkToken(r.Context(), s.Plaid)
 	if err != nil {
-		// http.Error writes an error message plus an HTTP status code to the response,
-		// then we `return` immediately so no further code in this function runs.
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-
-	// Tell the client the response body will be JSON.
 	w.Header().Set("Content-Type", "application/json")
-	// json.NewEncoder(w) writes JSON directly to the response writer `w`.
-	// map[string]string{...} builds a small JSON object with one key, "link_token".
-	json.NewEncoder(w).Encode(map[string]string{
-		"link_token": linkToken,
-	})
+	json.NewEncoder(w).Encode(map[string]string{"link_token": linkToken})
 }
 
+// HandleExchangePublicToken finishes Plaid Link: the dashboard sends the
+// public token Link gave it, and the item is stored.
 func (s *Server) HandleExchangePublicToken(w http.ResponseWriter, r *http.Request) {
-	// An anonymous (inline) struct type, used just to describe the shape of the
-	// JSON body we expect: {"public_token": "..."}. The backtick text after the
-	// field is a "struct tag" telling the JSON decoder which JSON key maps to this field.
 	var body struct {
 		PublicToken string `json:"public_token"`
 	}
-	// json.NewDecoder(r.Body) reads the raw request body; .Decode(&body) parses it
-	// as JSON and fills our `body` struct. `&body` passes body's memory address so
-	// Decode can write into it directly.
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	s.linkItem(w, r, body.PublicToken, "exchange_public_token")
+}
 
-	// Grabbing the context once and reusing it below, instead of calling r.Context() repeatedly.
-	ctx := r.Context()
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, body.PublicToken)
+// HandleSandboxLink is a dev-only shortcut for the whole Link flow: Plaid's
+// Sandbox makes the public token a customer would have got from Link.
+func (s *Server) HandleSandboxLink(w http.ResponseWriter, r *http.Request) {
+	publicToken, err := plaidclient.CreateSandboxPublicToken(r.Context(), s.Plaid)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	s.linkItem(w, r, publicToken, "sandbox_shortcut")
+}
 
-	// []byte(accessToken) converts the string into a byte slice, since Encrypt works on bytes.
+// HandleCustomSandboxLink is HandleSandboxLink with the caller's own
+// transactions, for what the fixed `user_good` data has no examples of, such
+// as salary or gig income. They go through the real Plaid API and the same
+// path as any other item, unlike hand-written evaluation data.
+func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		StartingBalance float64                                `json:"starting_balance"`
+		Transactions    []plaidclient.CustomSandboxTransaction `json:"transactions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	if len(body.Transactions) == 0 {
+		http.Error(w, "transactions must not be empty", http.StatusBadRequest)
+		return
+	}
+	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(r.Context(), s.Plaid, body.StartingBalance, body.Transactions)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	s.linkItem(w, r, publicToken, "custom_sandbox_shortcut")
+}
+
+// linkItem is the half of linking every route above shares: swap the public
+// token for the access token, store that encrypted, queue the first sync and
+// answer. The access token is never logged and never sent back.
+func (s *Server) linkItem(w http.ResponseWriter, r *http.Request, publicToken, via string) {
+	ctx := r.Context()
+	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
 	if err != nil {
 		http.Error(w, "encryption failed", http.StatusInternalServerError)
 		return
 	}
-
-	// storage.SaveItem does the actual database write. Note: we never keep accessToken
-	// around after this point, and we never send it back in any response — only
-	// encryptedToken ever touches the database, and only item_id ever leaves this function.
 	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
 		http.Error(w, "failed to store item", http.StatusInternalServerError)
 		return
 	}
-	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "exchange_public_token"})
+	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": via})
 
 	// Sync it now rather than waiting for Plaid's first webhook, which can't
 	// reach a service running on a laptop. The request goes in the same
@@ -253,116 +257,17 @@ func (s *Server) HandleExchangePublicToken(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// HandleSandboxLink is a dev-only shortcut: it simulates an entire Link flow
-// server-side, then runs the exact same store-the-token logic as above.
-func (s *Server) HandleSandboxLink(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// Ask Plaid's Sandbox-only endpoint for a fake public_token, as if a user had
-	// just finished clicking through Plaid Link in a browser.
-	publicToken, err := plaidclient.CreateSandboxPublicToken(ctx, s.Plaid)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	// From here down, this is identical to HandleExchangePublicToken — same exchange,
-	// same encryption, same storage call — just starting from a Sandbox-generated
-	// public_token instead of one supplied by a real frontend.
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
-	if err != nil {
-		http.Error(w, "encryption failed", http.StatusInternalServerError)
-		return
-	}
-
-	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
-		http.Error(w, "failed to store item", http.StatusInternalServerError)
-		return
-	}
-	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "sandbox_shortcut"})
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"item_id": itemID,
-		"status":  "linked",
-	})
-}
-
-// HandleCustomSandboxLink is HandleSandboxLink's sibling for when the fixed
-// `user_good` Sandbox dataset isn't enough — e.g. testing salary/gig-income
-// detection, which the default Sandbox user has no examples of at all. The
-// caller supplies the exact transactions to seed (real merchant names,
-// amounts, dates); those flow through the real Plaid API and the same
-// exchange/encrypt/store path as every other linked item, unlike hand-written
-// synthetic eval data which never touches Plaid or this pipeline.
-func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	var body struct {
-		StartingBalance float64                                `json:"starting_balance"`
-		Transactions    []plaidclient.CustomSandboxTransaction `json:"transactions"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
-	}
-	if len(body.Transactions) == 0 {
-		http.Error(w, "transactions must not be empty", http.StatusBadRequest)
-		return
-	}
-
-	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(ctx, s.Plaid, body.StartingBalance, body.Transactions)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	// From here down, identical to HandleSandboxLink — same exchange, same
-	// encryption, same storage call.
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
-	if err != nil {
-		http.Error(w, "encryption failed", http.StatusInternalServerError)
-		return
-	}
-
-	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
-		http.Error(w, "failed to store item", http.StatusInternalServerError)
-		return
-	}
-	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": "custom_sandbox_shortcut"})
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"item_id": itemID,
-		"status":  "linked",
-	})
-}
-
-// HandleSyncTransactions pulls transactions for a given item_id from Plaid,
-// normalizes each one, and stores it.
+// HandleSyncTransactions syncs one item now and answers when it's done: what
+// this sync changed, and how many transactions the item has stored. The two
+// differ when the queue's own sync got there first, so a script waiting for
+// Plaid to prepare an item's data should look at "stored".
 func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) {
-	// r.URL.Query() parses the URL's "?key=value" part; .Get("item_id") reads
-	// that specific parameter (empty string if it wasn't provided at all).
 	itemID := r.URL.Query().Get("item_id")
 	if itemID == "" {
 		http.Error(w, "item_id query param required", http.StatusBadRequest)
 		return
 	}
 
-	// All the real work now lives in SyncItemTransactions, shared with the
-	// worker pool — this handler is just the HTTP wrapper around it.
 	result, err := SyncItemTransactions(r.Context(), s.Plaid, s.DB, itemID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// GetAccessToken found no items row: the caller asked for an item
@@ -374,23 +279,26 @@ func (s *Server) HandleSyncTransactions(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	stored, err := storage.CountTransactions(r.Context(), s.DB, itemID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(result)
+	json.NewEncoder(w).Encode(struct {
+		SyncResult
+		Stored int `json:"stored"`
+	}{result, stored})
 }
 
-// HandleWebhook is the real endpoint Plaid calls automatically — no curl, no
-// manual trigger. It's intentionally tiny: verify it's genuinely from Plaid,
-// parse just enough of the payload to know what happened, hand off any real
-// work to the worker pool, and respond fast. Plaid expects webhook receivers
-// to acknowledge quickly; slow or blocking work here would risk Plaid
-// treating the delivery as failed and retrying it unnecessarily.
+// HandleWebhook receives Plaid's webhooks. It checks the signature, records in
+// Postgres that the item needs a sync, and answers; the queue's workers do the
+// sync. Plaid stops waiting after 10 seconds and sends it again.
 func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
-	// Read the raw bytes ourselves, rather than json.NewDecoder(r.Body)
-	// straight away — webhookverify.Verify needs the exact raw body to hash
-	// and compare against the verification JWT's own claim. MaxBytesReader
-	// stops reading at maxWebhookBody, so an oversized body costs 64 KiB,
-	// not whatever the sender chose.
+	// The raw bytes, because the signature covers their hash. MaxBytesReader
+	// stops reading at maxWebhookBody, so an oversized body costs 64 KiB, not
+	// whatever the sender chose.
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -406,10 +314,9 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := webhookverify.Verify(ctx, s.fetchWebhookVerificationKey, r.Header.Get("Plaid-Verification"), rawBody); err != nil {
-		// The reason is logged and audited, not returned to the caller —
-		// telling a forger exactly which check failed would just help them
-		// craft a better forgery. In a flood, only the first few per minute
-		// are written in full (see rejectionAudit).
+		// The reason is logged and audited, not sent back: telling a forger
+		// which check failed would help them. In a flood, only the first few per
+		// minute are written in full (see rejectionAudit).
 		auditCtx, cancelAudit := context.WithTimeout(r.Context(), s.auditTimeout)
 		written := s.rejections.log(auditCtx, map[string]any{"reason": err.Error(), "remote_addr": r.RemoteAddr})
 		cancelAudit()
@@ -426,10 +333,6 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// We only care about three fields out of everything Plaid might send, so
-	// we decode into a small anonymous struct with just those — any other
-	// fields in the JSON body (there are more, depending on webhook_type) are
-	// simply ignored by the decoder rather than causing an error.
 	var payload struct {
 		WebhookType string `json:"webhook_type"`
 		WebhookCode string `json:"webhook_code"`
@@ -440,10 +343,8 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Plaid sends many different webhook_type/webhook_code combinations (item
-	// errors, auth events, etc.) — for now we only act on the one that means
-	// "new transaction data is ready to sync." Everything else is acknowledged
-	// with a 200 and otherwise ignored; we're not handling those cases yet.
+	// Other webhooks (item errors, for example) are acknowledged and ignored
+	// for now; see Known limitations in the README.
 	sync := "not_needed"
 	if payload.WebhookType == "TRANSACTIONS" && payload.WebhookCode == "SYNC_UPDATES_AVAILABLE" {
 		// Written to Postgres before we answer, so once Plaid has its 200
@@ -477,9 +378,8 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// HandleSetWebhook is a dev-only endpoint that tells Plaid where to send
-// webhooks for a given item — needed once, so Plaid's real servers know our
-// (temporary, ngrok-tunneled) public URL.
+// HandleSetWebhook is dev-only: it tells Plaid where to send an item's
+// webhooks, such as an ngrok tunnel to this machine.
 func (s *Server) HandleSetWebhook(w http.ResponseWriter, r *http.Request) {
 	itemID := r.URL.Query().Get("item_id")
 	if itemID == "" {
@@ -496,8 +396,6 @@ func (s *Server) HandleSetWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	// The access_token never leaves this function — it's fetched, used, and
-	// discarded, same discipline as every other handler that touches it.
 	accessToken, err := storage.GetAccessToken(ctx, s.DB, itemID)
 	if err != nil {
 		http.Error(w, "failed to get access token: "+err.Error(), http.StatusInternalServerError)
@@ -512,10 +410,8 @@ func (s *Server) HandleSetWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// HandleFireWebhook is a dev-only endpoint that asks Plaid to actually send a
-// real webhook for a given item — from Plaid's own servers, to whatever URL
-// was set via HandleSetWebhook. This is the real end-to-end test: unlike our
-// earlier synthetic curl payloads, this webhook genuinely comes from Plaid.
+// HandleFireWebhook is dev-only: it makes Plaid send a real webhook for an item
+// to the URL set with HandleSetWebhook, to test delivery end to end.
 func (s *Server) HandleFireWebhook(w http.ResponseWriter, r *http.Request) {
 	itemID := r.URL.Query().Get("item_id")
 	if itemID == "" {

@@ -87,11 +87,8 @@ async def consume_forever(
         topic,
         bootstrap_servers=bootstrap_servers,
         group_id=group_id,
-        # "earliest" so a brand-new consumer group (or one whose offsets were
-        # deliberately reset) replays the topic from the start, rather than
-        # silently skipping everything published before it first connected —
-        # this is exactly the "replay by resetting the consumer group" story
-        # from the README's Section 9a.
+        # A new consumer group, or one whose offsets were reset, reads the
+        # topic from the start instead of skipping what came before it.
         auto_offset_reset="earliest",
         # Off: auto-commit commits on a timer, whether or not the message was
         # actually handled. A crash right after an auto-commit would lose
@@ -132,7 +129,7 @@ async def commit(consumer, record) -> bool:
     (IllegalStateError: not assigned). Both used to stop the loop, so one
     instance joining took down every other one, and their leaving caused
     the next rebalance: the full Berka replay lost all three instances that
-    way (docs/bugs.md). Now the loop carries on. The message stays
+    way (decision 58). Now the loop carries on. The message stays
     uncommitted, so the partition's owner reads it again from the last
     committed offset: at-least-once, and re-scoring is an upsert.
     """
@@ -146,6 +143,7 @@ async def commit(consumer, record) -> bool:
             record.topic, record.partition, record.offset, type(exc).__name__,
         )
         return False
+
 
 async def handle_message(
     record,

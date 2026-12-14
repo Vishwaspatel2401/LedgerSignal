@@ -1,20 +1,18 @@
-// This is the entry point of the program — every Go executable needs exactly one
-// package named "main" with exactly one func main() inside it. This file does almost
-// no real work itself; it just wires together the pieces built in internal/.
+// The ingestion service: links bank accounts through Plaid, receives Plaid's
+// webhooks, stores transactions and publishes them to Kafka. This file only
+// wires the pieces in internal/ together.
 package main
 
 import (
 	"cmp"
 	"context"
-	"log"      // simple logging to the terminal
-	"net/http" // Go's standard library HTTP server
-	"os"       // lets us read environment variables
-	"time"     // lets us express the retry backoff delay
+	"log"
+	"net/http"
+	"os"
+	"time"
 
-	"github.com/joho/godotenv" // loads variables from a .env file into the environment
+	"github.com/joho/godotenv"
 
-	// Our own packages, referenced by their full module path
-	// (module name "ledgersignal/ingestion", from go.mod, plus the folder path).
 	"ledgersignal/ingestion/internal/api"
 	"ledgersignal/ingestion/internal/audit"
 	kafkaproducer "ledgersignal/ingestion/internal/kafka"
@@ -42,22 +40,17 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 }
 
 func main() {
-	// godotenv.Load() reads the .env file in the current directory and sets each
-	// line as a real environment variable, so os.Getenv(...) below can find them.
-	// If no .env file exists (e.g. in production, where real env vars are set another way),
-	// this just logs a message and continues — it's not treated as fatal.
+	// Not fatal: in a deployment the variables are set another way.
 	if err := godotenv.Load(); err != nil {
 		log.Println("no .env file found, relying on real env vars")
 	}
 
-	// Apply any pending schema migrations before anything else touches Postgres —
-	// a fresh database (or one a phase behind) gets brought up to date automatically
-	// instead of requiring someone to run `migrate` by hand first.
+	// Before anything else touches Postgres, so a new database, or one that's
+	// behind, is brought up to date without anyone running a command.
 	if err := migrations.Up(os.Getenv("DATABASE_URL")); err != nil {
 		log.Fatal("failed to apply migrations: ", err)
 	}
 
-	// Build our Plaid client once, using credentials read from the environment.
 	plaidClient := plaidclient.NewClient(os.Getenv("PLAID_CLIENT_ID"), os.Getenv("PLAID_SECRET"))
 	// PLAID_API_URL is for drills only: it points the service at a fake Plaid
 	// (cmd/webhook-drill), so webhooks can be signed with a key the drill holds.
@@ -66,23 +59,14 @@ func main() {
 		plaidclient.UseServer(plaidClient, u)
 	}
 
-	// Build our Postgres connection pool once. context.Background() is the base,
-	// "no special conditions" context — used here because this isn't part of
-	// handling any specific incoming request, just one-time startup.
 	db, err := storage.NewPool(context.Background(), os.Getenv("DATABASE_URL"))
 	if err != nil {
-		// log.Fatal prints the message AND immediately exits the program — used here
-		// because a server with no working database connection can't do anything useful.
 		log.Fatal("failed to connect to postgres: ", err)
 	}
-	// `defer` schedules this call to run automatically right before main() returns —
-	// in practice here, that means "close the DB pool cleanly when the program shuts down."
 	defer db.Close()
 
-	// Build the Kafka producer once. KAFKA_BROKERS/KAFKA_TOPIC are plain
-	// config (not secrets), read the same way as everything else in .env.
-	// Create the event topic if this is a fresh environment, so publishing
-	// never falls back to the broker's auto-create (which uses 1 partition).
+	// Create the event topic if this is a new environment, so publishing never
+	// falls back to the broker's auto-create (which uses 1 partition).
 	if err := kafkaproducer.EnsureTopic(os.Getenv("KAFKA_BROKERS"), os.Getenv("KAFKA_TOPIC"), kafkaproducer.TopicPartitions); err != nil {
 		log.Fatalf("failed to ensure Kafka topic: %v", err)
 	}
@@ -96,8 +80,6 @@ func main() {
 	relay := &outbox.Relay{DB: db, Publisher: producer}
 	go relay.Run(context.Background())
 
-	// Persistent, queryable log of security-relevant events — same pool as
-	// everything else, no separate connection needed.
 	auditLogger := audit.NewLogger(db)
 
 	// Sync requests are kept in Postgres (sync_requests) and run by the
@@ -110,7 +92,6 @@ func main() {
 	})
 	syncs.Run(context.Background())
 
-	// Bundle every dependency into one Server, which every handler method will use.
 	srv := api.NewServer(plaidClient, db, syncs, auditLogger)
 	// Where the dashboard runs, so its page can use Plaid Link (cors.go).
 	srv.DashboardOrigin = cmp.Or(os.Getenv("DASHBOARD_ORIGIN"), api.DefaultDashboardOrigin)
@@ -119,8 +100,5 @@ func main() {
 	// usual one, e.g. for a failure drill.
 	addr := ":" + cmp.Or(os.Getenv("PORT"), "8080")
 	log.Println("listening on " + addr)
-	// ListenAndServe starts the web server, with srv.Routes() matching each
-	// request to its handler. It blocks for as long as the program serves
-	// requests; if it ever returns, log.Fatal prints the error and exits.
 	log.Fatal(newHTTPServer(addr, srv.Routes()).ListenAndServe())
 }

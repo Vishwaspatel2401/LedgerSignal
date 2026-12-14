@@ -5,7 +5,7 @@ those rows up, asks Claude, and saves the summary. Runs in the background of
 the intelligence service when ANTHROPIC_API_KEY is set, or by hand to drain
 a backlog (for example after an outage, or after rescore cleared summaries):
 
-    intelligence/venv/bin/python -m intelligence.enrichment_worker --drain
+    intelligence/venv/bin/python -m intelligence.enrichment_worker
 
 Rules:
   - HIGH first, then MEDIUM, then LOW; oldest first within a level.
@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
-from .enrichment import EnrichmentInput, Enricher, Outcome, make_client
+from .claude import make_client
+from .enrichment import EnrichmentInput, Enricher, Outcome
 from .models import RiskSignal, Transaction, is_live
 
 logger = logging.getLogger(__name__)
@@ -178,9 +179,8 @@ def drain(session_factory: SessionFactory, enricher: Enricher) -> BatchStats:
 def main(argv: list[str] | None = None) -> int:
     from .db import SessionLocal
 
-    parser = argparse.ArgumentParser(description="Fill in missing Claude summaries.")
-    parser.add_argument("--drain", action="store_true", help="enrich every waiting row, then exit")
-    parser.parse_args(argv)
+    # No options, but --help works and a mistyped flag fails.
+    argparse.ArgumentParser(description="Fill in every missing Claude summary, then exit.").parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
     client = make_client()

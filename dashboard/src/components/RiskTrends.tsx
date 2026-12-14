@@ -3,9 +3,9 @@ import * as d3 from "d3";
 import { api, type TransactionRow } from "../api";
 
 const COLOR: Record<string, string> = {
-  LOW: "#15803d",
-  MEDIUM: "#b45309",
-  HIGH: "#b91c1c",
+  LOW: "var(--success)",
+  MEDIUM: "var(--warning)",
+  HIGH: "var(--danger)",
 };
 
 export function RiskTrends() {
@@ -55,10 +55,11 @@ export function RiskTrends() {
       .attr("font-size", 11)
       .attr("color", "var(--ink-3)");
 
-    // The two real thresholds from risk_engine.py, not arbitrary lines.
+    // What the amount rule adds at each ratio (risk_engine.py). Points, not
+    // levels: 5x on its own is 40, still MEDIUM, and HIGH needs 50.
     const thresholds = [
-      { value: 3, label: "3x — medium" },
-      { value: 5, label: "5x — high" },
+      { value: 3, label: "3x: 20 points" },
+      { value: 5, label: "5x: 40 points" },
     ];
     thresholds.forEach((t) => {
       svg
@@ -91,7 +92,7 @@ export function RiskTrends() {
       .text((r) => `${r.merchant_name}: ${r.ratio_to_average}x average`);
   }, [rows]);
 
-  if (error) return <p className="error-text">Couldn't reach the backend — {error}</p>;
+  if (error) return <p className="error-text">Couldn't reach the backend: {error}</p>;
 
   const plotted = rows.filter((r) => r.ratio_to_average !== null).length;
 
@@ -101,9 +102,9 @@ export function RiskTrends() {
         <h1 className="page-title">Risk trends</h1>
       </div>
       <p className="muted" style={{ marginTop: -8, marginBottom: 14, fontSize: 12 }}>
-        Every transaction whose flagged reason includes a size-vs-average ratio ({plotted} of{" "}
-        {rows.length} loaded) — real dashed lines at 3x/5x, matching risk_engine.py's own
-        thresholds.
+        How many times the account's own average each flagged amount was ({plotted} of the latest{" "}
+        {rows.length} transactions). The dashed lines are where the amount rule adds points; a
+        transaction is MEDIUM from 20 points and HIGH from 50, so a large amount alone is never HIGH.
       </p>
       <div className="card">
         <svg ref={svgRef} width="100%" style={{ display: "block" }} />

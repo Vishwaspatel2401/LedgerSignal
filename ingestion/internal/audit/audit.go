@@ -1,15 +1,6 @@
-// Package audit implements a small, persistent, queryable log of
-// security-relevant events. Before this, the only record of "did someone
-// try to forge a webhook" or "when was this account linked" was whatever
-// happened to still be in log.Printf's stdout output — ephemeral, not
-// queryable, gone the moment the process restarts. This writes the same
-// kind of event to Postgres instead, where it can actually be searched,
-// counted, and kept.
-//
-// Deliberately narrow: this package only knows how to write one row to
-// audit_log. It doesn't know what a webhook or a worker pool is — callers
-// decide what's worth logging and pass in plain strings/maps, same "one
-// concern per package" pattern as crypto/storage/worker/ratelimit.
+// Package audit writes security-relevant events (an item linked, a webhook
+// accepted or rejected) to the audit_log table, where they can be searched
+// and counted after the process's own logs are gone.
 package audit
 
 import (
@@ -25,8 +16,6 @@ type Logger struct {
 	db *pgxpool.Pool
 }
 
-// NewLogger builds a Logger against an existing connection pool — the same
-// pool everything else already uses, not a separate connection.
 func NewLogger(db *pgxpool.Pool) *Logger {
 	return &Logger{db: db}
 }
@@ -49,10 +38,7 @@ func (l *Logger) Log(ctx context.Context, eventType, itemID string, detail map[s
 		return
 	}
 
-	// item_id is nullable in the table; an empty string is stored as NULL
-	// rather than as a literal empty string, so queries like
-	// "WHERE item_id IS NULL" behave the way anyone reading the schema
-	// would expect.
+	// No item is NULL, not an empty string.
 	var itemIDArg any
 	if itemID != "" {
 		itemIDArg = itemID

@@ -4,7 +4,7 @@
   --surface-2: #fafaf9;
   --ink: #18181b;
   --ink-2: #52525b;
-  --ink-3: #a1a1aa;
+  --ink-3: #696973; /* at least 4.5:1 on every background above */
   --border: #e4e4e7;
   --border-strong: #d4d4d8;
   --accent: #2563eb;
@@ -127,6 +127,16 @@ body {
   border-color: var(--ink);
 }
 
+/* More specific than .btn:hover, which would put white text on near-white. */
+.btn-primary:hover {
+  background: var(--ink-2);
+}
+
+.btn-group {
+  display: flex;
+  gap: 6px;
+}
+
 .stat-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -199,6 +209,91 @@ table.data-table tr:last-child td {
 
 table.data-table tr:hover td {
   background: var(--surface-2);
+}
+
+table.data-table tr.clickable {
+  cursor: pointer;
+}
+
+/* The button in a clickable row: looks like the text it replaces. */
+.row-button {
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Transaction detail: fixed to the right edge, so it's visible however long
+   the table behind it is. */
+.panel {
+  position: fixed;
+  inset: 16px 16px 16px auto;
+  width: 320px;
+  max-height: none;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
+}
+
+.panel::backdrop {
+  background: rgba(0, 0, 0, 0.15);
+}
+
+.panel-body {
+  min-height: 100%;
+  padding: 14px;
+}
+
+.panel .section-label {
+  font-weight: 400;
+  margin: 0 0 6px;
+}
+
+.panel-header,
+.panel-field {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.panel-id {
+  font-size: 11px;
+  word-break: break-all;
+  margin: 0 0 10px;
+}
+
+.panel-section {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 10px;
+  font-size: 12px;
+}
+
+.panel-section p {
+  margin: 0;
+}
+
+.panel-section ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.panel-section li {
+  margin-bottom: 4px;
 }
 
 .pill {

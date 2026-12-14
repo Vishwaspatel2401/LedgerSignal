@@ -1,17 +1,12 @@
-"""Phase 6 — the natural-language query interface (README's last Phase 6
-piece, alongside enrichment and the MCP server).
+"""The Ask page: a question in plain English, answered by Claude from the
+database.
 
-This deliberately doesn't let Claude write its own SQL against Postgres —
-that's a real prompt-injection/accuracy risk (a hallucinated query could read
-or touch anything). Instead, Claude picks from the exact same three safe,
-parameterized functions in queries.py that the MCP server exposes: it can
-only ever do what those functions already allow, nothing more. Same
-guardrail, two different front doors (HTTP here, MCP there).
+Claude never writes SQL, which could read or change anything. It picks from
+the same three read-only functions in queries.py that the MCP server offers,
+and can do nothing else.
 
-The flow is the standard "tool use" loop: ask Claude the question with a list
-of tools it may call; if it asks to call one, run the real Python function
-and hand the result back; repeat until it answers in plain English instead
-of asking for another tool call.
+The flow is the usual tool-use loop: send the question and the tools; if
+Claude asks for one, run it and send the result back; repeat until it answers.
 """
 import logging
 from datetime import date
@@ -19,14 +14,13 @@ from datetime import date
 import anthropic
 from sqlalchemy.orm import Session
 
-from . import queries
-from .enrichment import claude_breaker, make_client
+from . import claude, queries
 
 logger = logging.getLogger(__name__)
 
 CLAUDE_UNAVAILABLE = "Claude is unavailable right now, so I can't answer questions. Please try again in a minute."
+CLAUDE_REFUSED = "Claude couldn't process that question. Please try asking it another way."
 
-MODEL = "claude-haiku-4-5-20251001"
 MAX_TOOL_ROUNDS = 5  # a safety cap — never loop forever if Claude keeps asking for tools
 
 SYSTEM_PROMPT = """You answer questions about LedgerSignal's transaction and risk data.
@@ -106,34 +100,26 @@ def answer_question(session: Session, question: str) -> str:
     """Runs the ask-Claude / maybe-call-a-tool / ask-again loop until Claude
     replies with plain text instead of another tool request, or the round
     cap is hit. Returns a plain-English answer either way."""
-    client = make_client()
+    client = claude.make_client()
     if client is None:
         return "The NL query interface needs ANTHROPIC_API_KEY set in intelligence/.env."
 
     messages = [{"role": "user", "content": question}]
 
     for _ in range(MAX_TOOL_ROUNDS):
-        # Same breaker as the enrichment worker: if Claude is known to be
-        # down, answer at once instead of making the user wait out timeouts.
-        if not claude_breaker.allow():
-            return CLAUDE_UNAVAILABLE
         try:
-            response = client.messages.create(
-                model=MODEL,
+            response = claude.send(
+                client, claude.claude_breaker,
                 max_tokens=1024,
                 system=SYSTEM_PROMPT,
                 tools=TOOLS,
                 messages=messages,
             )
-        except anthropic.APIConnectionError:
-            claude_breaker.record_failure()
+        except claude.Unavailable:
             return CLAUDE_UNAVAILABLE
         except anthropic.APIStatusError as exc:
-            if exc.status_code in (408, 429) or exc.status_code >= 500:
-                claude_breaker.record_failure()
-                return CLAUDE_UNAVAILABLE
-            raise
-        claude_breaker.record_success()
+            logger.error("Claude refused a question: %s", exc)
+            return CLAUDE_REFUSED
 
         # Claude's reply becomes the next "assistant" turn in the conversation,
         # whether it's a final answer or a tool request — the API needs the

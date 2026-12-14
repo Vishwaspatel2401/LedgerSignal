@@ -168,7 +168,7 @@ def link_and_sync(persona: str, transactions: list[dict], starting_balance: floa
     item_id = link_resp["item_id"]
 
     sync_resp = post(f"/dev/sync-transactions?item_id={item_id}", {})
-    print(f"[{persona}] item_id={item_id} stored={sync_resp.get('stored')} has_more={sync_resp.get('has_more')}")
+    print(f"[{persona}] item_id={item_id} stored={sync_resp['stored']}")
     return item_id
 
 

@@ -1,8 +1,8 @@
 # Design decisions
 
 The choices that shaped LedgerSignal, what each one costs, and when it should be revisited.
-Newest decisions are added as they're made. Bugs and their fixes live in `bugs.md`; known
-limits of things that work today live in `caveats.md`.
+Newest decisions are added as they're made. Known limits of things that work today are in the
+[README](../Readme.md#known-limitations).
 
 Each entry has the same parts:
 
@@ -86,6 +86,8 @@ group them by area, so they aren't always in numeric order.
 | 66 | Explanation faithfulness is checked against the rules' reasons, by pattern matching and by hand | Evaluation |
 | 67 | A new account's amount is compared with every account's, for the medium score only | Risk |
 | 68 | The dashboard links banks through Plaid Link: CORS for one origin on the Link routes only, and the first sync queued on link | Dashboard |
+| 69 | Every Claude call goes through one function, which always reports the result to the circuit breaker | Reliability |
+| 70 | The intelligence API answers one browser origin, and at most 200 rows a request | Security |
 
 ---
 
@@ -475,8 +477,8 @@ available on the runner.
 
 Required approvals are set to 0.
 
-**Why:** A broken build reached `main` once, because the full test suite wasn't run before merging
-(see `bugs.md`). With this rule, a red build can't be merged at all. Squash merging keeps one commit
+**Why:** A broken build reached `main` once, because the full test suite wasn't run before merging.
+With this rule, a red build can't be merged at all. Squash merging keeps one commit
 per change.
 
 **Trade-off:**
@@ -621,7 +623,7 @@ versions tested locally. Database URLs name the driver: `postgresql+psycopg2://`
 `postgresql://`.
 
 **Why:** CI installed SQLAlchemy 2.1 while the laptop had 2.0. In 2.1 a bare `postgresql://` URL
-means the `psycopg` (v3) driver, which isn't installed, so CI failed on import (see `bugs.md`).
+means the `psycopg` (v3) driver, which isn't installed, so CI failed on import.
 - Pinning makes CI test exactly what runs locally.
 - An explicit driver means the URL can't change meaning in a future SQLAlchemy release.
 
@@ -888,7 +890,7 @@ The pending ID is in `removed`, and the posted transaction is in `added` with
 **Trade-off:**
 - The Sandbox dynamic user never produces `modified`, so modified handling is still only tested against the scripted fake.
 - The recording is a snapshot. If Plaid changes its responses later, this test won't notice until someone re-records.
-- Sandbox's timing is unreliable (see `bugs.md`), so recording sometimes needs a retried refresh. The tool handles that.
+- Sandbox's timing is unreliable, so recording sometimes needs a retried refresh. The tool handles that.
 
 **Revisit when:** Production or Development access is available. Then record a real bank's
 history through the same tool.
@@ -949,8 +951,8 @@ which keeps per-account order.
 
 **Why:** kafka-go's default is `RequireNone`: fire-and-forget, so `WriteMessages` returns nil
 without knowing whether the broker kept anything. The relay marks rows published as soon as the
-publish returns nil, so nil has to mean "Kafka has it". I found this while building the outbox (see
-`bugs.md`). It was also true before: a "successful" publish never guaranteed anything.
+publish returns nil, so nil has to mean "Kafka has it". I found this while building the outbox.
+It was also true before: a "successful" publish never guaranteed anything.
 
 **Trade-off:** each publish waits for a round trip to the broker. The relay sends 100 events per
 call, so this costs little.
@@ -992,8 +994,8 @@ queue is just a column on `risk_signals`, with a partial index on the rows still
 - The rule score is saved before Claude is even contacted, so it can't be lost to a crash during the call.
 - No database connection is held open while waiting for Claude.
 - A queue in Postgres, not a second Kafka topic: the state that matters ("does this row have a current summary?") is already in the row, and the worker can see when it changes.
-- A redelivered message keeps an existing summary if the score, level and reasons are unchanged. Before, it overwrote the summary with NULL whenever enrichment was skipped (see `bugs.md`).
-- `--drain` runs the same worker by hand for backlogs: after an outage, after adding an API key, or after `rescore`.
+- A redelivered message keeps an existing summary if the score, level and reasons are unchanged. Before, it overwrote the summary with NULL whenever enrichment was skipped.
+- `python -m intelligence.enrichment_worker` runs the same worker by hand for backlogs: after an outage, after adding an API key, or after `rescore`.
 
 **Trade-off:**
 - Summaries arrive a few seconds after the score, not with it.
@@ -1692,6 +1694,7 @@ with it:
   headers.
 - The exchange queues the item's first sync in the durable queue (decision 64), instead of waiting
   for Plaid's first webhook. It still answers "linked" if that fails, with `sync_queued: false`.
+  The `/dev/sandbox-link` routes do the same: all three share one function.
 - Plaid's script is loaded from its CDN on the first click by a 70-line module, not through the
   `react-plaid-link` package.
 
@@ -1715,3 +1718,40 @@ the first Link opens about a second later than it would with the script on the p
 **Revisit when:** the service has users and sign-in (the link token's `client_user_id` should be
 the signed-in user, and the Link routes need auth), or it runs behind a public address that can
 receive webhooks.
+
+### 69. Every Claude call goes through one function, which always reports the result to the circuit breaker
+
+**Decision:** `intelligence/claude.py` holds the model name, the client and `send()`. The enrichment
+worker and the Ask page both call `send()`, which asks the breaker, makes the call, tells the
+breaker how it went, and raises either `Unavailable` (an outage) or the API's own error (Claude is
+up but refused this request).
+
+**Why:** Each caller used to do this itself, and the two versions disagreed. The Ask page raised a
+400 or 401 without telling the breaker. After an outage the breaker lets one trial call through
+and waits for its result, so if that trial was a refused question, the breaker waited for good:
+Ask and the summaries both stayed off until the service restarted, with Claude healthy. A rule
+like "every allowed call must report back" is only safe in one place.
+
+**Trade-off:** The two callers now share one definition of an outage. A bad key (401) makes Ask say
+Claude is unavailable, rather than showing a server error; the real reason is in the log.
+
+**Revisit when:** a caller needs a different model or a different idea of what an outage is.
+
+### 70. The intelligence API answers one browser origin, and at most 200 rows a request
+
+**Decision:** The Python API sends CORS headers to `DASHBOARD_ORIGIN` only, the rule the Go Link
+routes already had (decision 68), instead of to every origin. `limit` on `/transactions` must be 1
+to 200; anything else is a 422.
+
+**Why:** With `*`, any page open in the same browser could read the transactions, and could post
+questions to `/query`, each of which spends the Claude key. Not being able to read the reply isn't
+enough there, because running the question is what costs money. `/query` takes JSON, so the browser
+asks first and is refused, and FastAPI refuses a body sent without a JSON content type, which would
+skip that check. A test covers both. 200 is what the Risk trends page asks for; before, -1 was a
+500 and 100,000 returned every row.
+
+**Trade-off:** A dashboard on another address needs `DASHBOARD_ORIGIN` set on both services. This
+still isn't sign-in: a program that isn't a browser ignores CORS (see Known limitations).
+
+**Revisit when:** there are users and sign-in, or a page needs more than 200 rows (then paging, not
+a higher limit).

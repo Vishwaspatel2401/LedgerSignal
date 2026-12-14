@@ -1,9 +1,7 @@
-"""Runs the income-classification evaluation suite and prints real,
-measured accuracy — the actual deliverable of README Section 8a's
-"Categorization Evaluation Suite" add-on: back a Claude-powered feature's
-accuracy claim with numbers, not vibes.
+"""Measures how often Claude classifies income correctly, against labelled
+examples (labeled_examples.py).
 
-Run from the repo root (same convention as main.py / mcp_server.py):
+Run from the repo root:
 
     intelligence/venv/bin/python -m intelligence.eval.run_eval
 
@@ -18,7 +16,8 @@ an outage says nothing about accuracy.
 from datetime import date
 from decimal import Decimal
 
-from ..enrichment import EnrichmentInput, Enricher, Outcome, make_client
+from ..claude import make_client
+from ..enrichment import EnrichmentInput, Enricher, Outcome
 from .labeled_examples import EXAMPLES, LabeledExample
 
 

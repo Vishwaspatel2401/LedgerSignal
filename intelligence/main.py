@@ -11,17 +11,18 @@ import asyncio
 import logging
 import threading
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from . import queries
+from . import config, queries
+from .claude import claude_breaker, make_client
 from .consumer import consume_forever
 from .db import SessionLocal
-from .enrichment import Enricher, claude_breaker, make_client
+from .enrichment import Enricher
 from .enrichment_worker import backlog, run_forever
 from .nl_query import answer_question
 
@@ -84,16 +85,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="LedgerSignal Intelligence Service", lifespan=lifespan)
 
-# The dashboard (Vite dev server, a different origin/port) needs to call
-# this API directly from the browser — local-dev-only, so allowing every
-# origin is fine here; a real deployment would name the actual frontend
-# origin instead of "*".
+# Only the dashboard's page may call this API from a browser. With "*", any
+# site open in the same browser could read the transactions and spend the
+# Claude key through /query. The Go service has the same rule (decision 68).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[config.DASHBOARD_ORIGIN],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
+
+# The most rows one request may ask for; the Risk trends page asks for this many.
+MAX_TRANSACTIONS = 200
 
 
 @app.get("/health")
@@ -120,9 +123,12 @@ async def health():
 
 
 @app.get("/transactions")
-async def list_transactions(limit: int = 50, risk: Literal["flagged", "high"] | None = None):
+async def list_transactions(
+    limit: Annotated[int, Query(ge=1, le=MAX_TRANSACTIONS)] = 50,
+    risk: Literal["flagged", "high"] | None = None,
+):
     """risk=flagged gives only MEDIUM and HIGH rows, risk=high only HIGH;
-    anything else is a 422."""
+    anything else, or a limit out of range, is a 422."""
     def _run():
         with SessionLocal() as session:
             return queries.list_recent_transactions(session, limit, risk)

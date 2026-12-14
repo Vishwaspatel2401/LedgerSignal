@@ -1,19 +1,12 @@
-"""Phase 6 / 8a — "MCP Server over LedgerSignal" (README Section 8a).
+"""An MCP server offering queries.py to any MCP client (Claude Code, Claude
+Desktop, Cursor), so it can answer questions about risk and spending.
 
-Exposes the read-only functions in queries.py as MCP tools, so any MCP
-client (Claude Desktop, Claude Code, Cursor) can ask about risk signals and
-spending directly — the same idea behind Plaid's own MCP support
-announcement, applied to this project.
+It's its own process, not part of main.py: an MCP client starts it and talks
+to it over stdio. To try it by hand:
 
-This is a separate, standalone process from main.py's FastAPI app — an MCP
-server speaks its own protocol over stdio, not HTTP, and a client starts it
-itself as a subprocess rather than connecting to something already running.
-
-Run directly for a quick manual check:
     intelligence/venv/bin/python -m intelligence.mcp_server
 
-To register it with an MCP client, point the client's config at this exact
-command (see docs/mcp.md for the ready-to-paste config block).
+.mcp.json in the repository root registers it with Claude Code.
 """
 from datetime import date
 

@@ -22,7 +22,7 @@ import (
 )
 
 // newLinkServer builds a Server on a fresh schema whose Plaid client calls a
-// fake that answers link token creation and the public token exchange. The
+// fake that answers the calls linking and a first sync make. The
 // queue's workers never run, so a queued sync stays where the test can see it.
 func newLinkServer(t *testing.T) *Server {
 	key := make([]byte, 32)
@@ -39,6 +39,16 @@ func newLinkServer(t *testing.T) *Server {
 		case "/item/public_token/exchange":
 			json.NewEncoder(w).Encode(map[string]any{
 				"access_token": "access-sandbox-test", "item_id": "item-linked", "request_id": "r",
+			})
+		case "/sandbox/public_token/create":
+			json.NewEncoder(w).Encode(map[string]any{"public_token": "public-sandbox-test", "request_id": "r"})
+		case "/transactions/sync":
+			json.NewEncoder(w).Encode(map[string]any{
+				"added": []any{map[string]any{
+					"account_id": "acct", "transaction_id": "txn-1", "amount": 12.5,
+					"iso_currency_code": "USD", "date": "2026-11-01", "name": "Coffee", "pending": false,
+				}},
+				"modified": []any{}, "removed": []any{}, "next_cursor": "c1", "has_more": false, "request_id": "r",
 			})
 		default:
 			http.NotFound(w, r)
@@ -64,33 +74,68 @@ func post(t *testing.T, h http.Handler, path, origin, body string) *httptest.Res
 	return rec
 }
 
-func TestExchangeStoresTheItemAndQueuesItsFirstSync(t *testing.T) {
-	s := newLinkServer(t)
-	rec := post(t, s.Routes(), "/link/exchange", DefaultDashboardOrigin, `{"public_token":"public-sandbox-test"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+// Every way of linking an item must do the same four things. They were three
+// copies of the code once, and only one of them queued the first sync.
+func TestEveryLinkRouteStoresTheItemAndQueuesItsFirstSync(t *testing.T) {
+	routes := []struct{ path, body, via string }{
+		{"/link/exchange", `{"public_token":"public-sandbox-test"}`, "exchange_public_token"},
+		{"/dev/sandbox-link", "", "sandbox_shortcut"},
+		{"/dev/sandbox-link/custom", `{"transactions":[{"date_transacted":"2026-11-01","date_posted":"2026-11-01","amount":5,"description":"X"}]}`, "custom_sandbox_shortcut"},
 	}
-	var got map[string]any
-	json.NewDecoder(rec.Body).Decode(&got)
-	if got["item_id"] != "item-linked" || got["sync_queued"] != true {
-		t.Fatalf("reply %v", got)
-	}
-	if strings.Contains(rec.Body.String(), "access-sandbox-test") {
-		t.Fatal("the access token was sent back to the browser")
-	}
+	for _, route := range routes {
+		t.Run(route.path, func(t *testing.T) {
+			s := newLinkServer(t)
+			rec := post(t, s.Routes(), route.path, "", route.body)
+			reply := rec.Body.String()
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, reply)
+			}
+			var got map[string]any
+			if err := json.Unmarshal([]byte(reply), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["item_id"] != "item-linked" || got["sync_queued"] != true {
+				t.Fatalf("reply %v", got)
+			}
+			if strings.Contains(reply, "access-sandbox-test") {
+				t.Fatal("the access token was sent back")
+			}
 
-	ctx := context.Background()
-	var stored []byte
-	if err := s.DB.QueryRow(ctx, `SELECT access_token_encrypted FROM items WHERE item_id = 'item-linked'`).Scan(&stored); err != nil {
-		t.Fatalf("item not stored: %v", err)
+			ctx := context.Background()
+			var stored []byte
+			if err := s.DB.QueryRow(ctx, `SELECT access_token_encrypted FROM items WHERE item_id = 'item-linked'`).Scan(&stored); err != nil {
+				t.Fatalf("item not stored: %v", err)
+			}
+			if strings.Contains(string(stored), "access-sandbox-test") {
+				t.Fatal("the access token was stored in plain text")
+			}
+			var queued, audited int
+			s.DB.QueryRow(ctx, `SELECT count(*) FROM sync_requests WHERE item_id = 'item-linked'`).Scan(&queued)
+			s.DB.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE event_type = 'item_linked' AND detail->>'via' = $1`, route.via).Scan(&audited)
+			if queued != 1 || audited != 1 {
+				t.Fatalf("%d sync requests queued and %d audit rows, want 1 of each", queued, audited)
+			}
+		})
 	}
-	if strings.Contains(string(stored), "access-sandbox-test") {
-		t.Fatal("the access token was stored in plain text")
+}
+
+// A script seeding an item waits for its data by syncing until some is
+// stored. The queue may have synced the item first, so "stored" has to count
+// what's there, not what this call added.
+func TestSyncReportsWhatIsStoredNotOnlyWhatItAdded(t *testing.T) {
+	s := newLinkServer(t)
+	h := s.Routes()
+	post(t, h, "/dev/sandbox-link", "", "")
+	if _, err := SyncItemTransactions(context.Background(), s.Plaid, s.DB, "item-linked"); err != nil {
+		t.Fatal(err) // the queue's sync
 	}
-	var queued int
-	s.DB.QueryRow(ctx, `SELECT count(*) FROM sync_requests WHERE item_id = 'item-linked'`).Scan(&queued)
-	if queued != 1 {
-		t.Fatalf("%d sync requests queued for the new item, want 1", queued)
+	rec := post(t, h, "/dev/sync-transactions?item_id=item-linked", "", "")
+	var got struct{ Added, Stored *int }
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("status %d: %v", rec.Code, err)
+	}
+	if got.Added == nil || got.Stored == nil || *got.Stored != 1 {
+		t.Fatalf("reply %s, want added and stored, with stored 1", rec.Body)
 	}
 }
 

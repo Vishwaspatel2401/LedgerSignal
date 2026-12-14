@@ -1,12 +1,8 @@
-"""Phase 6 — the read-only query functions behind both the MCP server
-(mcp_server.py) and the NL query interface (coming next). Written once here
-so neither has to duplicate the actual SQLAlchemy queries — they just parse
-their own input format (MCP tool args, or a natural-language question) and
-call these.
+"""The read-only queries behind the dashboard's API (main.py), the MCP server
+(mcp_server.py) and the Ask page (nl_query.py).
 
-Every function takes an already-open `session` rather than opening its own —
-same reasoning as risk_engine.score_transaction: keeps these testable without
-a real database, and lets callers control the session's lifetime.
+Every function takes an open `session`, so tests can pass one that's rolled
+back afterwards and callers decide how long it lives.
 """
 import re
 from datetime import date, timedelta
@@ -16,10 +12,9 @@ from sqlalchemy.orm import Session
 
 from .models import Item, RiskSignal, Transaction, is_live
 
-# Pulls the "3.4x" back out of risk_engine's own reason string ("Amount is
-# 3.4x this account's average outgoing transaction") rather than storing the
-# raw ratio as a separate column — the dashboard's risk-scatter view wants
-# it, but it's derived data, not something the schema needs to carry.
+# The Risk trends chart needs the ratio as a number. It's only stored inside
+# the reason the engine wrote ("Amount is 3.4x the average of ..."), so it's
+# read back out of there rather than kept in a second column.
 _RATIO_PATTERN = re.compile(r"(\d+\.?\d*)x")
 
 
