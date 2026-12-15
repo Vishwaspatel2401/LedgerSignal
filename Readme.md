@@ -333,15 +333,20 @@ trigger (decisions 59, 60, 67).
 Total score maps to `HIGH` at 50 and above, `MEDIUM` at 20 and above, otherwise `LOW`. Each
 firing rule appends a human-readable reason to `reasons`.
 
-After a rule change, re-score what's already stored:
+Each score is saved with the version of the rules that made it. After a rule change, see what it
+would do to the stored scores, then apply it (decision 73):
 
 ```bash
+intelligence/venv/bin/python -m intelligence.eval.rules_report
 intelligence/venv/bin/python -m intelligence.rescore --dry-run
 intelligence/venv/bin/python -m intelligence.rescore
 ```
 
-It only rewrites rows whose score, level or reasons changed, all in one database transaction.
-It clears their Claude `risk_summary`, because that summary explained the old reasons, and it
+The report ([latest](docs/results/rules.md)) writes nothing to the database. How Plaid's own
+practices shaped this is in [docs/plaid-notes.md](docs/plaid-notes.md).
+
+`rescore` only rewrites rows whose score, level or reasons changed, all in one database
+transaction; the rest just get the current rule version. It clears their Claude `risk_summary`, because that summary explained the old reasons, and it
 keeps `income_classification`. Running it twice changes nothing the second time.
 
 Claude then adds a plain-English `risk_summary`, and classifies credits as salary, gig

@@ -24,6 +24,12 @@ from sqlalchemy.orm import Session
 from .models import CategoryDailyTotal, Transaction, is_live
 from .schemas import NormalizedTransactionEvent
 
+# Saved with every score, so a stored score can be traced to the rules that made
+# it (decision 73). Add 1 when a change here can change a score, level or
+# reason, and say what changed:
+#   1  the rules as of decision 67, the first version recorded
+RULES_VERSION = 1
+
 # Hand-set. A sweep of 840 settings on real fraud labels found nothing better
 # (decision 61).
 LARGE_AMOUNT_HIGH_RATIO = Decimal("5")  # amount is >= 5x the account's average -> high-weight flag
@@ -48,6 +54,7 @@ class RiskAssessment:
     score: float
     level: str
     reasons: list[str] = field(default_factory=list)
+    rule_version: int = RULES_VERSION
 
 
 # The reason each rule gives, in one place: the explanation-faithfulness

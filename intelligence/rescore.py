@@ -7,8 +7,8 @@ Run from the repo root:
 
 What it does, for every live transaction that has a risk signal:
   - Scores it again with the current rules (risk_engine.score_transaction_id).
-  - If score, level and reasons all match what's stored, it leaves the row
-    alone, including updated_at.
+  - If score, level and reasons all match what's stored, it only records the
+    current rule version: these rules agree with the stored score.
   - If anything differs, it writes the new score, level and reasons, and
     clears risk_summary. That summary was Claude's explanation of the *old*
     reasons; leaving it would show an explanation that contradicts the data
@@ -65,6 +65,8 @@ def rescore(session: Session, *, dry_run: bool = False) -> RescoreResult:
             and signal.risk_level == new.level
             and list(signal.reasons or []) == new.reasons
         )
+        if not dry_run:
+            signal.rule_version = new.rule_version
         if unchanged:
             continue
 

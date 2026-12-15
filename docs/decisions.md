@@ -90,6 +90,7 @@ group them by area, so they aren't always in numeric order.
 | 70 | The intelligence API answers one browser origin, and at most 200 rows a request | Security |
 | 71 | A Claude spend limit counts as an outage, recognised by its message | Reliability |
 | 72 | A tool request from Claude that isn't allowed gets an error saying what is | Claude |
+| 73 | Every score records its rule version, and a rule change is compared with stored scores before it's applied | Risk |
 
 ---
 
@@ -1795,3 +1796,29 @@ would save that, but then Claude would report 50 rows as if they were all of the
 
 **Revisit when:** a question needs more than 50 rows. That's a job for a tool that counts or sums
 in SQL, not for a bigger limit.
+
+### 73. Every score records its rule version, and a rule change is compared with stored scores before it's applied
+
+**Decision:** `RULES_VERSION` in `risk_engine.py` is saved with every score
+(`risk_signals.rule_version`). Before a rule change is applied with `rescore`,
+`python -m intelligence.eval.rules_report` scores every stored transaction with the new code and
+shows before and after: flags, each rule, the most flagged merchants, and whether the planted
+anomalies are still caught. It writes nothing to the database.
+
+**Why:**
+- Plaid's own risk product works this way. [Signal Rules](https://plaid.com/docs/signal/signal-rules/)
+  shows the backtested effect of an edited rule before it's published (read 2026-12-15).
+- The first run showed the need. 229 of 2,756 stored scores no longer matched the rules, 25 of them
+  by level: new accounts, which decision 67 started to compare with everyone's. The rest differ only
+  in points or wording. Nothing in the data said which rules had made them.
+- A test fails on any change to the rules' code, so nobody changes a rule without deciding whether
+  it needs a new version.
+
+**Trade-off:**
+- A row keeps only its latest score and version, not its history. Re-scoring replaces what it said.
+- Scores from before this change have no version. They stay "not recorded" until they're re-scored.
+- The test also fails on a harmless refactor, which then costs one line to update.
+- The report runs on made-up Sandbox accounts. It shows what a change does, not how precise it is.
+
+**Revisit when:** someone needs to know what a customer was shown on a past date. Then keep every
+score in a history table.
