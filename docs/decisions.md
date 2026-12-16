@@ -92,6 +92,7 @@ group them by area, so they aren't always in numeric order.
 | 72 | A tool request from Claude that isn't allowed gets an error saying what is | Claude |
 | 73 | Every score records its rule version, and a rule change is compared with stored scores before it's applied | Risk |
 | 74 | Repeat payments add no amount points, low-confidence categories aren't "new", and Link asks for 180 days | Risk |
+| 75 | Known mistakes of the risk rules are kept as tests that are expected to fail | Risk |
 
 ---
 
@@ -1860,3 +1861,24 @@ score in a history table.
 - 180 days applies only to newly connected accounts, and a bank may give less.
 
 **Revisit when:** people can mark a flag as wrong. Then measure the 20 days and the 20% on real answers.
+
+### 75. Known mistakes of the risk rules are kept as tests that are expected to fail
+
+**Decision:** `tests/test_hard_cases.py` has 20 difficult cases: ten frauds that try to look normal,
+and ten normal payments that look like fraud. The right answer for each was written before the
+rules were run. The nine the rules get wrong stay in, marked as expected failures with the reason
+([results](results/hard-cases.md)).
+
+**Why:**
+- The anomalies planted in the Sandbox data are three obvious kinds. Catching 27 of 27 said little
+  about fraud that tries to hide, or about what decision 74 cost.
+- Here that cost is visible: two fewer false alarms, and one missed fraud (the same charge 30 days later).
+- It corrected an assumption. A second rent payment two days later isn't flagged, with or without
+  the repeat rule, because the amount is normal for its category.
+- An expected failure that starts passing fails the build, so the list can't go out of date.
+
+**Trade-off:** The cases are hand-picked on a made-up account. They show how the rules behave, not how
+often they're right.
+
+**Revisit when:** a rule changes, or there are real answers about which flags were right. No rule was
+changed to pass these cases: fitting rules to 20 examples we wrote would prove nothing.
