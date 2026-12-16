@@ -329,3 +329,24 @@ func TestRefreshTransactions_SendsAccessToken(t *testing.T) {
 		t.Errorf("expected access_token in body, got %v", gotBody["access_token"])
 	}
 }
+
+func TestCreateLinkToken_AsksFor180DaysOfHistory(t *testing.T) {
+	var got struct {
+		Transactions struct {
+			DaysRequested int `json:"days_requested"`
+		} `json:"transactions"`
+	}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decoding the request: %v", err)
+		}
+		jsonHandler(http.StatusOK, `{"link_token":"test-token"}`)(w, r)
+	})
+
+	if _, err := CreateLinkToken(context.Background(), client); err != nil {
+		t.Fatalf("CreateLinkToken: %v", err)
+	}
+	if got.Transactions.DaysRequested != 180 {
+		t.Errorf("days_requested = %d, want 180", got.Transactions.DaysRequested)
+	}
+}

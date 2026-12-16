@@ -18,6 +18,10 @@ transactions in the same direction, else with every account's earlier
 transactions in the same category and direction (medium score only,
 decision 67), else not at all. Money in and money out never mix, and a zero
 amount is skipped.
+
+Two exceptions in the engine are left out: repeat payments and LOW-confidence
+categories (decision 74). The datasets have no merchants and no confidence
+levels, so neither can ever apply to them.
 """
 from collections import defaultdict
 from dataclasses import dataclass

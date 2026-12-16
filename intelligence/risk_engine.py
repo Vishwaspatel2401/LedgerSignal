@@ -16,13 +16,22 @@ stored row, not the event, for the same reason: an old event replayed after
 a newer change still scores the current data.
 """
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from .models import CategoryDailyTotal, Transaction, is_live
 from .schemas import NormalizedTransactionEvent
+
+# Saved with every score, so a stored score can be traced to the rules that made
+# it (decision 73). Add 1 when a change here can change a score, level or
+# reason, and say what changed:
+#   1  the rules as of decision 67, the first version recorded
+#   2  no amount points for a repeat payment, no new-category points when Plaid
+#      isn't sure of the category (decision 74)
+RULES_VERSION = 2
 
 # Hand-set. A sweep of 840 settings on real fraud labels found nothing better
 # (decision 61).
@@ -33,6 +42,11 @@ VELOCITY_THRESHOLD = 5           # this many same-day transactions -> flag
 # the same category if it has that many, else in the same direction. Fewer
 # than that and "typical for this account" is a guess (decision 60).
 MIN_AMOUNT_HISTORY = 5
+# A large amount is normal if the account paid the same merchant within 20% of
+# it, at least 20 days before: monthly rent, but not a repeat charge two days
+# later (decision 74).
+REPEAT_AMOUNT_TOLERANCE = Decimal("0.20")
+REPEAT_MIN_DAYS = 20
 
 SCORE_LARGE_AMOUNT_HIGH = 40
 SCORE_LARGE_AMOUNT_MEDIUM = 20
@@ -48,6 +62,7 @@ class RiskAssessment:
     score: float
     level: str
     reasons: list[str] = field(default_factory=list)
+    rule_version: int = RULES_VERSION
 
 
 # The reason each rule gives, in one place: the explanation-faithfulness
@@ -120,11 +135,12 @@ def _earlier(txn: Transaction) -> tuple:
     """The account's live transactions from before this one's date (see the
     module docstring). That also leaves out the transaction itself.
 
-    The rules only touch account_id, transaction_date, amount, category and
+    The rules that run on every transaction only touch account_id, transaction_date, amount, category and
     removed_at, which are all in the covering index (migration 000010), so
     Postgres answers them from the index without reading the table. Keep it
     that way: count rows with func.count(), not count(Transaction.id), and
-    add any new column a rule needs to the index (decision 57).
+    add any new column a rule needs to the index (decision 57). The exception
+    is _is_repeat_payment, which runs only when an amount looks large.
     """
     return (
         Transaction.account_id == txn.account_id,
@@ -134,6 +150,44 @@ def _earlier(txn: Transaction) -> tuple:
 
 
 def _amount_rule(session: Session, txn: Transaction) -> Fired | None:
+    """An unusually large amount, unless it's a repeat payment like rent."""
+    fired = _large_amount(session, txn)
+    if fired and _is_repeat_payment(session, txn):
+        return None
+    return fired
+
+
+def _is_repeat_payment(session: Session, txn: Transaction) -> bool:
+    """Has this account had a similar amount with this merchant, in the same
+    direction, at least REPEAT_MIN_DAYS before?
+
+    Merchants match on Plaid's merchant_entity_id. Plaid doesn't always give
+    one, so if either side has none, they match on name instead.
+    """
+    merchant_id = (txn.raw_payload or {}).get("merchant_entity_id")
+    earlier_id = Transaction.raw_payload["merchant_entity_id"].astext
+    same_merchant = []
+    if merchant_id:
+        same_merchant.append(earlier_id == merchant_id)
+    if txn.merchant_name:
+        same_name = func.lower(Transaction.merchant_name) == func.lower(txn.merchant_name)
+        same_merchant.append(and_(same_name, earlier_id.is_(None)) if merchant_id else same_name)
+    if not same_merchant:
+        return False
+    # Amounts keep their sign, so money in never matches money out.
+    return session.query(
+        session.query(Transaction)
+        .filter(
+            *_earlier(txn),
+            Transaction.transaction_date <= txn.transaction_date - timedelta(days=REPEAT_MIN_DAYS),
+            func.abs(Transaction.amount - txn.amount) <= REPEAT_AMOUNT_TOLERANCE * func.abs(Transaction.amount),
+            or_(*same_merchant),
+        )
+        .exists()
+    ).scalar()
+
+
+def _large_amount(session: Session, txn: Transaction) -> Fired | None:
     """Is this amount unusually large for this account? $2,000 is normal for
     one account and far out of pattern for another.
 
@@ -237,8 +291,12 @@ def _velocity_rule(session: Session, txn: Transaction) -> Fired | None:
 
 def _new_category_rule(session: Session, txn: Transaction) -> Fired | None:
     """A category this account hasn't used before this date. Worth little on
-    its own, more alongside another rule."""
+    its own, more alongside another rule. Skipped when Plaid's confidence in
+    the category is LOW: the category may be wrong, so "new" means little."""
     if not txn.category:
+        return None
+    plaid_category = (txn.raw_payload or {}).get("personal_finance_category") or {}
+    if plaid_category.get("confidence_level") == "LOW":
         return None
     used_before = (
         session.query(func.count())

@@ -90,6 +90,8 @@ group them by area, so they aren't always in numeric order.
 | 70 | The intelligence API answers one browser origin, and at most 200 rows a request | Security |
 | 71 | A Claude spend limit counts as an outage, recognised by its message | Reliability |
 | 72 | A tool request from Claude that isn't allowed gets an error saying what is | Claude |
+| 73 | Every score records its rule version, and a rule change is compared with stored scores before it's applied | Risk |
+| 74 | Repeat payments add no amount points, low-confidence categories aren't "new", and Link asks for 180 days | Risk |
 
 ---
 
@@ -1795,3 +1797,66 @@ would save that, but then Claude would report 50 rows as if they were all of the
 
 **Revisit when:** a question needs more than 50 rows. That's a job for a tool that counts or sums
 in SQL, not for a bigger limit.
+
+### 73. Every score records its rule version, and a rule change is compared with stored scores before it's applied
+
+**Decision:** `RULES_VERSION` in `risk_engine.py` is saved with every score
+(`risk_signals.rule_version`). Before a rule change is applied with `rescore`,
+`python -m intelligence.eval.rules_report` scores every stored transaction with the new code and
+shows before and after: flags, each rule, the most flagged merchants, and whether the planted
+anomalies are still caught. It writes nothing to the database.
+
+**Why:**
+- Plaid's own risk product works this way. [Signal Rules](https://plaid.com/docs/signal/signal-rules/)
+  shows the backtested effect of an edited rule before it's published (read 2026-12-15).
+- The first run showed the need. 229 of 2,756 stored scores no longer matched the rules, 25 of them
+  by level: new accounts, which decision 67 started to compare with everyone's. The rest differ only
+  in points or wording. Nothing in the data said which rules had made them.
+- A test fails on any change to the rules' code, so nobody changes a rule without deciding whether
+  it needs a new version.
+
+**Trade-off:**
+- A row keeps only its latest score and version, not its history. Re-scoring replaces what it said.
+- Scores from before this change have no version. They stay "not recorded" until they're re-scored.
+- The test also fails on a harmless refactor, which then costs one line to update.
+- The report runs on made-up Sandbox accounts. It shows what a change does, not how precise it is.
+
+**Revisit when:** someone needs to know what a customer was shown on a past date. Then keep every
+score in a history table.
+
+### 74. Repeat payments add no amount points, low-confidence categories aren't "new", and Link asks for 180 days
+
+**Decision:** Rules version 2, plus a longer history:
+- A large amount adds no points if the account had an amount within 20% of it with the same
+  merchant, in the same direction, at least 20 days before. Merchants match on Plaid's
+  `merchant_entity_id`, or on name when either transaction has no ID.
+- A new category adds no points when Plaid's confidence in the category is LOW.
+- Link tokens ask for 180 days of history instead of Plaid's default of 90.
+
+**Why:** Rent was the most flagged merchant, and it isn't suspicious. The before/after report
+(decision 73) on 2,756 Sandbox transactions:
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| Flagged | 243 | 166 |
+| Rent flagged | 68 | 34 (each account's first payment) |
+| Planted anomalies caught | 27 of 27 | 27 of 27 |
+
+- The 20 days are there for fraud. Without them, a second charge two days after the first would
+  look like a normal bill. The same report gives 160 flags with a 1-day limit, so being strict
+  costs 6 flags. A 32-day limit misses the next monthly payment and gives 219.
+- The 20% isn't tuned. 5%, 10% and 30% give the same result on this data.
+
+**Trade-off:**
+- A similar charge at a merchant the account already pays, 20 or more days later, adds no amount
+  points even if it's fraud. The other rules still run.
+- An earlier payment counts even if it was fraud itself, because nobody can mark it as fraud yet.
+- Large weekly payments can be flagged until there's a similar one at least 20 days old.
+- A LOW category still counts as used, so a later, confident transaction in it isn't "new".
+- The repeat check reads the table, not only the index (decision 57). It runs only when an amount
+  already looks large.
+- The fraud-labelled datasets have no merchants or confidence levels, so they can't show whether
+  this improves precision. The flags above are from made-up accounts.
+- 180 days applies only to newly connected accounts, and a bank may give less.
+
+**Revisit when:** people can mark a flag as wrong. Then measure the 20 days and the 20% on real answers.

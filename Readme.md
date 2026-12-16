@@ -323,26 +323,34 @@ not the event.
 | Large amount, medium | ≥ 3x the account's average before this date | 20 |
 | Large amount, new account | ≥ 3x every account's average in this category, when the account has fewer than 5 of its own | 20 |
 | Velocity | ≥ 5 transactions on the same day | 25 |
-| New category | No earlier transaction in this category | 15 |
+| New category | No earlier transaction in this category, unless Plaid's confidence in it is LOW | 15 |
 
 "The account's average" is over its earlier transactions in the same category and direction (money
 in or out), or all of them in that direction if the category has fewer than 5; with fewer than 5
 in either, it's every account's earlier ones in that category, kept as daily totals by a database
 trigger (decisions 59, 60, 67).
 
+A repeat payment such as rent adds no large-amount points: the account had an amount within 20% of
+it with the same merchant at least 20 days before (decision 74).
+
 Total score maps to `HIGH` at 50 and above, `MEDIUM` at 20 and above, otherwise `LOW`. Each
 firing rule appends a human-readable reason to `reasons`.
 
-After a rule change, re-score what's already stored:
+Each score is saved with the version of the rules that made it. After a rule change, see what it
+would do to the stored scores, then apply it (decision 73):
 
 ```bash
+intelligence/venv/bin/python -m intelligence.eval.rules_report
 intelligence/venv/bin/python -m intelligence.rescore --dry-run
 intelligence/venv/bin/python -m intelligence.rescore
 ```
 
-It only rewrites rows whose score, level or reasons changed, all in one database transaction.
-It clears their Claude `risk_summary`, because that summary explained the old reasons, and it
-keeps `income_classification`. Running it twice changes nothing the second time.
+The report ([latest](docs/results/rules.md)) writes nothing to the database. How Plaid's own
+practices shaped this is in [docs/plaid-notes.md](docs/plaid-notes.md).
+
+`rescore` only rewrites rows whose score, level or reasons changed, all in one database
+transaction; the rest just get the current rule version. It clears their Claude `risk_summary`,
+because that summary explained the old reasons, and it keeps `income_classification`. Running it twice changes nothing the second time.
 
 Claude then adds a plain-English `risk_summary`, and classifies credits as salary, gig
 income, transfer, refund, or other. That happens after the score is saved, in the enrichment

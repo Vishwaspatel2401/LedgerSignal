@@ -310,6 +310,7 @@ def save_assessment(session: Session, plaid_transaction_id: str, assessment: Ris
         risk_score=assessment.score,
         risk_level=assessment.level,
         reasons=assessment.reasons,
+        rule_version=assessment.rule_version,
     )
     unchanged = and_(
         RiskSignal.risk_score == stmt.excluded.risk_score,
@@ -322,6 +323,7 @@ def save_assessment(session: Session, plaid_transaction_id: str, assessment: Ris
             "risk_score": stmt.excluded.risk_score,
             "risk_level": stmt.excluded.risk_level,
             "reasons": stmt.excluded.reasons,
+            "rule_version": stmt.excluded.rule_version,
             "risk_summary": case((unchanged, RiskSignal.risk_summary), else_=None),
             "enriched_at": case((unchanged, RiskSignal.enriched_at), else_=None),
             "enrichment_attempts": case((unchanged, RiskSignal.enrichment_attempts), else_=0),

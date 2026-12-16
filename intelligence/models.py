@@ -84,6 +84,9 @@ class RiskSignal(Base):
     risk_score = Column(Numeric(5, 2), nullable=False)
     risk_level = Column(String, nullable=False)
     reasons = Column(JSONB, nullable=False, default=list)
+    # Migration 000014. risk_engine.RULES_VERSION when this was scored; NULL for
+    # rows scored before versions were recorded.
+    rule_version = Column(Integer)
     # Claude's, added by the enrichment worker after scoring; NULL until then.
     risk_summary = Column(String)
     income_classification = Column(String)
