@@ -15,7 +15,7 @@ from intelligence.tests.test_removed_transactions import add_txn
 from intelligence.tests.test_rescore import CORRECT_BIG, D, add_signal, setup_account, signal
 
 # The code of risk_engine.py, without comments and docstrings.
-FINGERPRINT = "1c68abb528771b8d"
+FINGERPRINT = "9ccf02703a2ddba0"
 
 
 def fingerprint() -> str:

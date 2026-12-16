@@ -6,9 +6,9 @@ transactions this project has stored. Last read: **2026-12-15**.
 | What Plaid does | What I found here | What I did | Status |
 |---|---|---|---|
 | [Signal Rules](https://plaid.com/docs/signal/signal-rules/) shows the backtested effect of a rule edit before it's published | 229 of 2,756 stored scores no longer matched the current rules, and nothing said so | Every score records its rule version, and a [before/after report](results/rules.md) runs before any change is applied ([decision 73](decisions.md)) | Done |
-| Each category has a [confidence level](https://plaid.com/docs/api/products/transactions/). LOW means another category may fit better | 70 of 374 "new category" results rest on a LOW category | Don't count a new category when Plaid isn't sure of it | Next |
-| `merchant_entity_id` is a stable ID for a merchant | 74% of stored transactions have one. Rent is the most flagged merchant, with 68 flags | Don't add amount points when the account has paid this merchant a similar amount before. Match by ID, then by name | Next |
-| Asking for at least 180 days of history is recommended for [recurring transactions](https://plaid.com/docs/api/products/transactions/) | Link tokens here don't ask for a length of history | Set `days_requested` to 180 | Next |
+| Each category has a [confidence level](https://plaid.com/docs/api/products/transactions/). LOW means another category may fit better | 70 of 374 "new category" results rest on a LOW category | A new category adds no points when Plaid isn't sure of it ([decision 74](decisions.md)) | Done |
+| `merchant_entity_id` is a stable ID for a merchant | 74% of stored transactions have one. Rent is the most flagged merchant, with 68 flags | A repeat payment at least 20 days after a similar one adds no amount points. Rent flags went from 68 to 34 ([decision 74](decisions.md)) | Done |
+| Asking for at least 180 days of history is recommended for [recurring transactions](https://plaid.com/docs/api/products/transactions/) | Link tokens here didn't ask for a length of history | Set `days_requested` to 180 for new connections | Done |
 | Signal customers [report their decisions and returns](https://plaid.com/docs/api/products/signal/), which is what rules are tuned on | There's no way to say a flag was wrong | A "Suspicious" or "Looks fine" button on each flag | Planned |
 
 ## Considered and left out

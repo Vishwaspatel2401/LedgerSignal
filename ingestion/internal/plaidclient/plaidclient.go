@@ -35,6 +35,11 @@ func UseServer(client *plaid.APIClient, baseURL string) {
 	client.GetConfig().Servers = plaid.ServerConfigurations{{URL: baseURL}}
 }
 
+// historyDays is how much transaction history to ask Plaid for. The default is
+// 90 days; the risk rules compare with an account's past, so more is better.
+// A bank may still give less, and it only applies to newly connected accounts.
+const historyDays = 180
+
 // CreateLinkToken asks Plaid for the token that opens Plaid Link in the
 // dashboard.
 func CreateLinkToken(ctx context.Context, client *plaid.APIClient) (string, error) {
@@ -42,6 +47,7 @@ func CreateLinkToken(ctx context.Context, client *plaid.APIClient) (string, erro
 	// One demo user for now; with sign-in, this would be the signed-in user's ID.
 	request.SetUser(plaid.LinkTokenCreateRequestUser{ClientUserId: "dev-user-1"})
 	request.SetProducts([]plaid.Products{plaid.PRODUCTS_TRANSACTIONS})
+	request.SetTransactions(plaid.LinkTokenTransactions{DaysRequested: plaid.PtrInt32(historyDays)})
 
 	resp, _, err := client.PlaidApi.LinkTokenCreate(ctx).
 		LinkTokenCreateRequest(*request).
