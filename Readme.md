@@ -345,6 +345,9 @@ intelligence/venv/bin/python -m intelligence.rescore --dry-run
 intelligence/venv/bin/python -m intelligence.rescore
 ```
 
+Twenty hard cases, including the nine the rules get wrong, are in
+[docs/results/hard-cases.md](docs/results/hard-cases.md) (decision 75).
+
 The report ([latest](docs/results/rules.md)) writes nothing to the database. How Plaid's own
 practices shaped this is in [docs/plaid-notes.md](docs/plaid-notes.md).
 
