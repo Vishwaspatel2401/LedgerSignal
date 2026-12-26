@@ -1,0 +1,48 @@
+# The only thing the internet can reach. Caddy gets and renews the HTTPS
+# certificate for SITE_DOMAIN by itself.
+{
+	admin off
+}
+
+{$SITE_DOMAIN} {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+	log
+
+	# Plaid's servers can't type a password. This route is protected by Plaid's
+	# signature instead, checked in the ingestion service.
+	handle /webhooks/plaid {
+		reverse_proxy ingestion:8080
+	}
+
+	# Everything else needs the site password.
+	handle {
+		basic_auth {
+			{$SITE_USER} {$SITE_PASSWORD_HASH}
+		}
+
+		handle_path /api/* {
+			reverse_proxy intelligence:8000
+		}
+
+		# Only the two Link routes. The ingestion service's /dev routes would let
+		# a visitor change where an item's webhooks go.
+		handle /link/* {
+			reverse_proxy ingestion:8080
+		}
+		handle /dev/* {
+			respond 404
+		}
+
+		handle {
+			root * /srv
+			file_server
+		}
+	}
+}

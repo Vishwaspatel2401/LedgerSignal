@@ -25,6 +25,9 @@ Set at build time, from the environment or a `.env.local` file ([.env.example](.
 | `VITE_API_URL` | `http://localhost:8000` | The intelligence service: transactions, scores, questions |
 | `VITE_INGESTION_URL` | `http://localhost:8080` | The ingestion service: Plaid Link tokens and the exchange |
 
+The live demo serves the dashboard and both services from one address, so it's built with `/api` and
+an empty string ([Dockerfile](Dockerfile)).
+
 If the dashboard runs anywhere other than `http://localhost:5173`, set `DASHBOARD_ORIGIN` on the
 ingestion service and the intelligence service to its address too: each answers a browser only from
 that one origin.

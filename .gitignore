@@ -13,3 +13,7 @@ docs/intelligence-service.md
 docs/kafka.md
 docs/mcp.md
 docs/transactions.md
+
+deploy/.env
+deploy/backups/
+deploy/*.log

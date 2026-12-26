@@ -57,7 +57,7 @@ func TestNewClient_AttachesAuthHeaders(t *testing.T) {
 	client := NewClient("test-client-id", "test-secret")
 	client.GetConfig().Servers = plaid.ServerConfigurations{{URL: server.URL}}
 
-	if _, err := CreateLinkToken(context.Background(), client); err != nil {
+	if _, err := CreateLinkToken(context.Background(), client, ""); err != nil {
 		t.Fatalf("CreateLinkToken returned an error: %v", err)
 	}
 
@@ -72,7 +72,7 @@ func TestNewClient_AttachesAuthHeaders(t *testing.T) {
 func TestCreateLinkToken_Success(t *testing.T) {
 	client := newTestClient(t, jsonHandler(http.StatusOK, `{"link_token":"link-sandbox-abc123"}`))
 
-	got, err := CreateLinkToken(context.Background(), client)
+	got, err := CreateLinkToken(context.Background(), client, "")
 	if err != nil {
 		t.Fatalf("CreateLinkToken returned an error: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestCreateLinkToken_Success(t *testing.T) {
 func TestCreateLinkToken_PropagatesServerError(t *testing.T) {
 	client := newTestClient(t, jsonHandler(http.StatusInternalServerError, `{"error_message":"boom"}`))
 
-	if _, err := CreateLinkToken(context.Background(), client); err == nil {
+	if _, err := CreateLinkToken(context.Background(), client, ""); err == nil {
 		t.Fatal("expected CreateLinkToken to return an error on a 500 response, got nil")
 	}
 }
@@ -107,7 +107,7 @@ func TestExchangePublicToken_Success(t *testing.T) {
 func TestCreateSandboxPublicToken_Success(t *testing.T) {
 	client := newTestClient(t, jsonHandler(http.StatusOK, `{"public_token":"public-sandbox-999"}`))
 
-	got, err := CreateSandboxPublicToken(context.Background(), client)
+	got, err := CreateSandboxPublicToken(context.Background(), client, "")
 	if err != nil {
 		t.Fatalf("CreateSandboxPublicToken returned an error: %v", err)
 	}
@@ -294,7 +294,7 @@ func TestCreateCustomSandboxPublicToken_SendsTheAccountAsThePassword(t *testing.
 
 	token, err := CreateCustomSandboxPublicToken(context.Background(), client, 3800, []CustomSandboxTransaction{
 		{DateTransacted: "2026-11-01", DatePosted: "2026-11-02", Amount: -1200.5, Description: "Acme Payroll"},
-	})
+	}, "")
 	if err != nil || token != "public-sandbox-custom" {
 		t.Fatalf("token %q, error %v", token, err)
 	}
@@ -343,10 +343,40 @@ func TestCreateLinkToken_AsksFor180DaysOfHistory(t *testing.T) {
 		jsonHandler(http.StatusOK, `{"link_token":"test-token"}`)(w, r)
 	})
 
-	if _, err := CreateLinkToken(context.Background(), client); err != nil {
+	if _, err := CreateLinkToken(context.Background(), client, ""); err != nil {
 		t.Fatalf("CreateLinkToken: %v", err)
 	}
 	if got.Transactions.DaysRequested != 180 {
 		t.Errorf("days_requested = %d, want 180", got.Transactions.DaysRequested)
+	}
+}
+
+// An item keeps the webhook URL it was linked with, so leaving it out means a
+// deployed service never hears about that item again after its first sync.
+func TestNewItemsGetTheWebhookURL(t *testing.T) {
+	const hook = "https://demo.test/webhooks/plaid"
+	var got struct {
+		Webhook string `json:"webhook"`
+		Options struct {
+			Webhook string `json:"webhook"`
+		} `json:"options"`
+	}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		got.Webhook, got.Options.Webhook = "", ""
+		json.NewDecoder(r.Body).Decode(&got)
+		jsonHandler(http.StatusOK, `{"link_token":"l","public_token":"p"}`)(w, r)
+	})
+	ctx := context.Background()
+
+	for _, want := range []string{hook, ""} {
+		if _, err := CreateLinkToken(ctx, client, want); err != nil || got.Webhook != want {
+			t.Errorf("link token: webhook %q, want %q (error %v)", got.Webhook, want, err)
+		}
+		if _, err := CreateSandboxPublicToken(ctx, client, want); err != nil || got.Options.Webhook != want {
+			t.Errorf("sandbox item: webhook %q, want %q (error %v)", got.Options.Webhook, want, err)
+		}
+		if _, err := CreateCustomSandboxPublicToken(ctx, client, 1, nil, want); err != nil || got.Options.Webhook != want {
+			t.Errorf("custom sandbox item: webhook %q, want %q (error %v)", got.Options.Webhook, want, err)
+		}
 	}
 }

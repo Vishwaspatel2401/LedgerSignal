@@ -11,6 +11,7 @@ from decimal import Decimal
 
 import pytest
 
+from intelligence import config
 from intelligence.circuit_breaker import CircuitBreaker
 from intelligence.consumer import save_assessment
 from intelligence.enrichment import EnrichmentResult, Outcome
@@ -208,3 +209,15 @@ def test_worker_drops_a_summary_when_only_the_reasons_changed(db_session, factor
 
     assert stats.stale == 1
     assert signal(db_session, "t1").risk_summary is None
+
+
+def test_levels_left_out_get_no_summary_and_dont_count_as_waiting(db_session, factory, monkeypatch):
+    score(db_session, "low", SMALL)
+    score(db_session, "medium", BIG)
+    assert backlog(db_session) == 2
+    monkeypatch.setattr(config, "CLAUDE_SUMMARY_LEVELS", ["MEDIUM", "HIGH"])
+    assert backlog(db_session) == 1
+    enricher = ScriptedEnricher(Outcome.OK)
+    drain(factory, enricher)
+    assert enricher.seen == ["medium"]
+    assert signal(db_session, "low").risk_summary is None

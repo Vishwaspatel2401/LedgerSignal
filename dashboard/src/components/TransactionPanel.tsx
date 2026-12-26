@@ -54,7 +54,7 @@ export function TransactionPanel({ transaction: t, onClose }: { transaction: Tra
         )}
         <section className="panel-section">
           <h3 className="section-label">Claude's summary</h3>
-          <p className="muted">{t.risk_summary ?? "No Claude summary yet for this transaction."}</p>
+          <p className="muted">{t.risk_summary ?? "No Claude summary for this transaction."}</p>
         </section>
         {/* What the summary was written from, so a reviewer can check it says
             no more than the rules found (decision 66). */}

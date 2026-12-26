@@ -54,6 +54,7 @@ export function Ask() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && send()}
+            maxLength={500}
             placeholder="Ask a question about your spending or risk"
           />
           <button className="btn btn-primary" onClick={send} disabled={loading}>

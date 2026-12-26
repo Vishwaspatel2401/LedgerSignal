@@ -41,13 +41,17 @@ func UseServer(client *plaid.APIClient, baseURL string) {
 const historyDays = 180
 
 // CreateLinkToken asks Plaid for the token that opens Plaid Link in the
-// dashboard.
-func CreateLinkToken(ctx context.Context, client *plaid.APIClient) (string, error) {
+// dashboard. webhookURL is where Plaid sends the new item's webhooks; empty
+// means nowhere, which is normal on a laptop Plaid can't reach.
+func CreateLinkToken(ctx context.Context, client *plaid.APIClient, webhookURL string) (string, error) {
 	request := plaid.NewLinkTokenCreateRequest("LedgerSignal", "en", []plaid.CountryCode{plaid.COUNTRYCODE_US})
 	// One demo user for now; with sign-in, this would be the signed-in user's ID.
 	request.SetUser(plaid.LinkTokenCreateRequestUser{ClientUserId: "dev-user-1"})
 	request.SetProducts([]plaid.Products{plaid.PRODUCTS_TRANSACTIONS})
 	request.SetTransactions(plaid.LinkTokenTransactions{DaysRequested: plaid.PtrInt32(historyDays)})
+	if webhookURL != "" {
+		request.SetWebhook(webhookURL)
+	}
 
 	resp, _, err := client.PlaidApi.LinkTokenCreate(ctx).
 		LinkTokenCreateRequest(*request).
@@ -71,9 +75,10 @@ func ExchangePublicToken(ctx context.Context, client *plaid.APIClient, publicTok
 }
 
 // CreateSandboxPublicToken does what a customer finishing Plaid Link would,
-// for Sandbox's standard test user (`user_good`). Sandbox only.
-func CreateSandboxPublicToken(ctx context.Context, client *plaid.APIClient) (string, error) {
-	return sandboxPublicToken(ctx, client, "", "")
+// for Sandbox's standard test user (`user_good`). Sandbox only. webhookURL is
+// as in CreateLinkToken.
+func CreateSandboxPublicToken(ctx context.Context, client *plaid.APIClient, webhookURL string) (string, error) {
+	return sandboxPublicToken(ctx, client, "", "", webhookURL)
 }
 
 // CreateSandboxPublicTokenForUser is CreateSandboxPublicToken for one of
@@ -81,19 +86,24 @@ func CreateSandboxPublicToken(ctx context.Context, client *plaid.APIClient) (str
 // whose transactions change each time RefreshTransactions is called. Those
 // users accept any non-blank password.
 func CreateSandboxPublicTokenForUser(ctx context.Context, client *plaid.APIClient, username string) (string, error) {
-	return sandboxPublicToken(ctx, client, username, "pass_good")
+	return sandboxPublicToken(ctx, client, username, "pass_good", "")
 }
 
 // sandboxBank is First Platypus Bank, a Sandbox test bank that doesn't use
 // OAuth, so a test user's name and password are honoured.
 const sandboxBank = "ins_109508"
 
-func sandboxPublicToken(ctx context.Context, client *plaid.APIClient, username, password string) (string, error) {
+func sandboxPublicToken(ctx context.Context, client *plaid.APIClient, username, password, webhookURL string) (string, error) {
 	request := plaid.NewSandboxPublicTokenCreateRequest(sandboxBank, []plaid.Products{plaid.PRODUCTS_TRANSACTIONS})
-	if username != "" {
+	if username != "" || webhookURL != "" {
 		options := plaid.NewSandboxPublicTokenCreateRequestOptions()
-		options.SetOverrideUsername(username)
-		options.SetOverridePassword(password)
+		if username != "" {
+			options.SetOverrideUsername(username)
+			options.SetOverridePassword(password)
+		}
+		if webhookURL != "" {
+			options.SetWebhook(webhookURL)
+		}
 		request.SetOptions(*options)
 	}
 	resp, _, err := client.PlaidApi.SandboxPublicTokenCreate(ctx).
@@ -132,7 +142,7 @@ type CustomSandboxTransaction struct {
 // CreateCustomSandboxPublicToken is CreateSandboxPublicToken for a user with
 // one checking account holding exactly these transactions. Plaid takes the
 // account, as JSON, in place of the password of the user "user_custom".
-func CreateCustomSandboxPublicToken(ctx context.Context, client *plaid.APIClient, startingBalance float64, transactions []CustomSandboxTransaction) (string, error) {
+func CreateCustomSandboxPublicToken(ctx context.Context, client *plaid.APIClient, startingBalance float64, transactions []CustomSandboxTransaction, webhookURL string) (string, error) {
 	account, err := json.Marshal(map[string]any{
 		"override_accounts": []map[string]any{{
 			"type":             "depository",
@@ -145,7 +155,25 @@ func CreateCustomSandboxPublicToken(ctx context.Context, client *plaid.APIClient
 	if err != nil {
 		return "", err
 	}
-	return sandboxPublicToken(ctx, client, "user_custom", string(account))
+	return sandboxPublicToken(ctx, client, "user_custom", string(account), webhookURL)
+}
+
+// MaxTransactionsPerAdd is how many transactions Plaid takes in one
+// AddSandboxTransactions call.
+const MaxTransactionsPerAdd = 10
+
+// AddSandboxTransactions adds transactions to an item that's already linked,
+// as if the customer had made them. The next sync returns them. Plaid refuses
+// dates in the future, and more than MaxTransactionsPerAdd at once. Sandbox only.
+func AddSandboxTransactions(ctx context.Context, client *plaid.APIClient, accessToken string, transactions []CustomSandboxTransaction) error {
+	added := make([]plaid.CustomSandboxTransaction, len(transactions))
+	for i, t := range transactions {
+		added[i] = *plaid.NewCustomSandboxTransaction(t.DateTransacted, t.DatePosted, t.Amount, t.Description)
+	}
+	_, _, err := client.PlaidApi.SandboxTransactionsCreate(ctx).
+		SandboxTransactionsCreateRequest(*plaid.NewSandboxTransactionsCreateRequest(accessToken, added)).
+		Execute()
+	return err
 }
 
 // SyncPage is one page of Plaid's /transactions/sync response: everything

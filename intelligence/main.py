@@ -9,16 +9,18 @@ when the app starts, and stops cleanly when it shuts down.
 """
 import asyncio
 import logging
+import signal
 import threading
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import config, queries
+from .ask_limit import AskLimit
 from .claude import claude_breaker, make_client
 from .consumer import consume_forever
 from .db import SessionLocal
@@ -40,6 +42,10 @@ def _on_consumer_done(task: asyncio.Task) -> None:
         return  # normal shutdown
     consumer_error = task.exception()
     logger.critical("Kafka consumer stopped: %r", consumer_error, exc_info=consumer_error)
+    if config.EXIT_WHEN_CONSUMER_STOPS:
+        # What `docker stop` sends: uvicorn shuts down cleanly, the container
+        # exits, Docker starts it again, and the uncommitted message is re-read.
+        signal.raise_signal(signal.SIGTERM)
 
 
 @asynccontextmanager
@@ -147,8 +153,11 @@ def summary():
         return queries.get_summary_stats(session)
 
 
+ask_limit = AskLimit()
+
+
 class QueryRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=500)  # every character is paid for
 
 
 class QueryResponse(BaseModel):
@@ -158,4 +167,6 @@ class QueryResponse(BaseModel):
 @app.post("/query", response_model=QueryResponse)
 def query(request: QueryRequest):
     """The Ask page: a question in plain English, answered by Claude."""
+    if not ask_limit.allow():
+        raise HTTPException(429, "Too many questions just now. Please try again in a couple of minutes.")
     return QueryResponse(answer=answer_question(SessionLocal, request.question))

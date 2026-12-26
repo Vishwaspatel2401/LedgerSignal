@@ -93,6 +93,12 @@ group them by area, so they aren't always in numeric order.
 | 73 | Every score records its rule version, and a rule change is compared with stored scores before it's applied | Risk |
 | 74 | Repeat payments add no amount points, low-confidence categories aren't "new", and Link asks for 180 days | Risk |
 | 75 | Known mistakes of the risk rules are kept as tests that are expected to fail | Risk |
+| 76 | The live demo is one server running Docker Compose, with images built on it | Infrastructure |
+| 77 | One shared password in front of everything except Plaid's webhook | Security |
+| 78 | The demo gains a real day every night, through Plaid, instead of being reset | Infrastructure |
+| 79 | In production, the intelligence service exits when its Kafka consumer dies | Reliability |
+| 80 | In production, Redpanda waits for the disk before it acknowledges | Kafka |
+| 81 | In the live demo, Claude explains only flagged transactions, and questions are limited | Claude |
 
 ---
 
@@ -1882,3 +1888,108 @@ often they're right.
 
 **Revisit when:** a rule changes, or there are real answers about which flags were right. No rule was
 changed to pass these cases: fitting rules to 20 examples we wrote would prove nothing.
+
+## Deployment (Phase 5)
+
+The guide is [deploy.md](deploy.md).
+
+### 76. The live demo is one server running Docker Compose, with images built on it
+
+**Decision:** Everything runs on one free Oracle Cloud ARM server with 4 GB of memory, from one
+Compose file (`deploy/`). The server builds the images itself from the repository. CI builds the same
+images on an ARM machine, starts the whole thing and checks it from outside.
+
+**Why:**
+- It has to cost nothing. Oracle's free tier has enough memory for Postgres, Redpanda and three
+  services, and it doesn't run out after some months.
+- Building on the server needs no image registry and no credentials for one.
+- 4 GB of the 12 GB that's free, because Oracle may take back servers that stay under 20% of
+  memory, CPU and network.
+
+**Trade-off:** If the server goes, so does the demo, and an update pauses it. Compiling the Go service
+peaks at 2.9 GB, so the server needs a swap file, and a build there competes with the running
+services. Backups are on the same disk.
+
+**Revisit when:** someone depends on it, or builds disturb the running services. Then CI should publish
+the images.
+
+### 77. One shared password in front of everything except Plaid's webhook
+
+**Decision:** Caddy asks for one shared username and password on every path. The exception is
+`/webhooks/plaid`, which is protected by Plaid's signature. `/dev/*` answers 404 from outside, and no
+other container has a public port.
+
+**Why:** The services have no sign-in (see Known limitations). Open to the internet, anyone could link
+banks, spend the Claude key through Ask, or use `/dev/set-webhook` to send an item's webhooks
+elsewhere. A password in the proxy closes all of that in one place, without touching either service.
+
+**Trade-off:** It isn't accounts: everyone shares one password and sees the same data, and it can only be
+taken back by changing it for everyone. Someone reviewing the project has to type it.
+
+**Revisit when:** different people should see different data. That needs real accounts, in the services.
+
+### 78. The demo gains a real day every night, through Plaid, instead of being reset
+
+**Decision:** A nightly job (`cmd/demo-day`) adds one made-up customer's purchases for the day to a
+Sandbox item with Plaid's `/sandbox/transactions/create`, then has Plaid send the real webhook. What the
+customer buys depends only on the date, and the job adds every day since the last one stored.
+
+**Why:**
+- Wiping and re-seeding would only show that seeding works. This way the webhook, signature check, sync,
+  outbox, Kafka, scoring and summary all run every night. If the webhook doesn't arrive, the job
+  syncs directly, so the demo stays current, but reports a failure.
+- Because a day depends only on its date, a missed night is filled in by the next and a second
+  run adds nothing.
+- The first version made a large purchase every three days. Simulated over eight months with the real
+  rules, none were flagged from the sixth month on: each raised the average the next was compared
+  with. Now there's one every four days, in categories with many small purchases, and every third follows
+  small "does this card work" charges. All are flagged for the first 20 weeks of data.
+
+**Trade-off:**
+- After those 20 weeks about 4 in 10 are flagged, until the demo customer is started over by hand.
+- The data was designed to be flagged. It shows that the pipeline works, and says nothing about how good
+  the rules are; that's what the IEEE-CIS and Berka results are for.
+
+**Revisit when:** Plaid changes the endpoint, or the demo has real users.
+
+### 79. In production, the intelligence service exits when its Kafka consumer dies
+
+**Decision:** With `EXIT_WHEN_CONSUMER_STOPS=true`, the service shuts itself down if the consumer stops,
+and Docker starts it again. Off by default.
+
+**Why:** `/health` already answers 503 when the consumer is dead, for "an orchestrator" to act on. Docker
+Compose isn't one: it restarts a container that exited, but leaves an unhealthy one running. The
+site would have looked fine while nothing was scored.
+
+**Trade-off:** While Kafka is down, the dashboard's data is unavailable too, because the same process
+serves it and keeps restarting.
+
+**Revisit when:** the consumer and the API run as separate processes. Then only the consumer restarts.
+
+### 80. In production, Redpanda waits for the disk before it acknowledges
+
+**Decision:** The production broker runs with `--unsafe-bypass-fsync=false`. Development keeps the image's
+default, `true`.
+
+**Why:** The image starts in developer mode, which acknowledges a message before it's on disk. The outbox
+(decision 45) marks an event published on that acknowledgement and never sends it again. A power cut
+in between would lose the event, and its transaction would never be scored.
+
+**Trade-off:** Each write waits for the disk. The outbox publishes in batches of 100, so at this volume
+it doesn't matter. Development still has the gap, which is fine for data that can be made again.
+
+**Revisit when:** there are three brokers. Then a message is safe once two have it, even if one loses power.
+
+### 81. In the live demo, Claude explains only flagged transactions, and questions are limited
+
+**Decision:** `CLAUDE_SUMMARY_LEVELS=MEDIUM,HIGH` in production; all levels elsewhere. Ask takes ten
+questions at once, then one every two minutes, for everyone together, and at most 500 characters each.
+
+**Why:** Claude is the only part of the demo that costs money. Most transactions are LOW, with no
+reasons to explain. The password is shared, so there's no user to count questions for.
+
+**Trade-off:** LOW transactions have no summary and no income label in the demo. One person can use up the
+questions for everyone. The count is kept in memory, so a restart resets it. What really stops
+spending is the limit set in the Claude Console (decision 71).
+
+**Revisit when:** there are accounts. Then count per user.

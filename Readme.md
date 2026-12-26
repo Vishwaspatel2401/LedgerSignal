@@ -8,7 +8,7 @@ service consumes them, scores them against a rule engine, enriches them with Cla
 serves both a REST API and an MCP server over the results.
 
 Status: runs locally end to end, from linking a bank in the dashboard to a scored, explained
-transaction. Nothing is deployed yet.
+transaction. The deployment is built and tested in CI ([guide](docs/deploy.md)); it isn't live yet.
 
 ## Architecture
 
@@ -94,7 +94,9 @@ ingestion/            Go service
   internal/audit      audit_log writer
   internal/events     Kafka event schema
   migrations/         golang-migrate SQL, embedded and run on startup
+  internal/demo       the live demo's made-up customer, one day at a time
   cmd/migrate         apply migrations without starting the service
+  cmd/demo-day        nightly job: adds today's purchases to the demo
   scripts/            Sandbox dataset seeding
 
 intelligence/         Python service
@@ -107,13 +109,15 @@ intelligence/         Python service
   circuit_breaker.py  stops calling Claude during an outage
   fake_claude.py      fake Claude API for tests and drills
   nl_query.py         natural-language query via Claude tool use
+  ask_limit.py        how often the Ask page may be used
   queries.py          shared read queries
   mcp_server.py       MCP server exposing the same queries
   models.py, db.py, schemas.py, config.py
   eval/               income-classification and explanation-faithfulness checks; real-data replay (IEEE-CIS, Berka)
 
 dashboard/            React 19 + Vite + d3
-docs/                 design decisions, with their trade-offs
+deploy/               the live demo: Compose file, Caddy, backups, smoke test
+docs/                 design decisions, with their trade-offs; deploy.md
   results/            generated evaluation reports
 ```
 
@@ -140,7 +144,8 @@ KAFKA_TOPIC=normalized-transactions
 ```
 
 Optional: `DASHBOARD_ORIGIN` (default `http://localhost:5173`), the one browser origin allowed to
-call the Link routes (decision 68).
+call the Link routes (decision 68). `PLAID_WEBHOOK_URL` is where Plaid sends webhooks for items linked
+from then on; leave it unset on a laptop.
 
 Create the Python environment from the lockfile, which pins every package with hashes:
 
@@ -162,6 +167,8 @@ ANTHROPIC_API_KEY=...
 Optional: `KAFKA_DLQ_TOPIC` (default `<KAFKA_TOPIC>.dlq`). Each service creates the
 topic it writes to on startup, so there's no topic setup step. `DASHBOARD_ORIGIN` works as in the
 ingestion service: this one answers a browser only from that origin (decision 70).
+`CLAUDE_SUMMARY_LEVELS` (default all) picks which risk levels get a summary, and
+`EXIT_WHEN_CONSUMER_STOPS` is for the deployment (decisions 79 and 81).
 
 Leaving `ANTHROPIC_API_KEY` unset is supported. Scoring works the same; rows simply wait
 for a summary. To fill in summaries later (after adding the key, after an outage, or after
@@ -211,6 +218,7 @@ curl -XPOST "localhost:8080/dev/sync-transactions?item_id=<id from above>"
 | POST | `/link/token` | Create a Plaid Link token for the dashboard |
 | POST | `/link/exchange` | Exchange a public token, encrypt and store the access token, queue the first sync |
 | POST | `/webhooks/plaid` | Plaid webhook receiver: signature verified, body capped at 64 KiB |
+| GET | `/health` | 204 if it can reach Postgres, else 503 |
 | POST | `/dev/sandbox-link` | Link the built-in `user_good` Sandbox item and queue its first sync |
 | POST | `/dev/sandbox-link/custom` | The same, with transactions the caller supplies |
 | POST | `/dev/sync-transactions` | Sync an item now; replies with what changed and how many transactions are `stored` |
@@ -233,7 +241,8 @@ summarized past 10 a minute ([decision 63](docs/decisions.md)).
 | GET | `/summary` | Account count, 7-day flagged counts, 30-day spend |
 | POST | `/query` | Natural-language question, answered via Claude tool use |
 
-`/query` gives Claude a fixed set of read-only tools and caps the loop at 5 tool rounds.
+`/query` gives Claude a fixed set of read-only tools and caps the loop at 5 tool rounds. It takes 10
+questions at once, then one every 2 minutes; past that it answers 429 (decision 81).
 Claude never sees or writes SQL directly.
 
 ## Event schema
@@ -687,8 +696,9 @@ in CI they fail instead.
 - **No sign-in.** Every route is open to anyone who can reach the ports, and every linked bank
   belongs to one demo user. CORS stops other sites' pages from reading replies, and from asking
   Claude questions (decisions 68 and 70), but they can still send requests to the ingestion
-  service. Fine on a laptop, not on a public address.
-- **Not deployed.**
+  service. The deployment puts one shared password in front of all of it (decision 77), which keeps
+  strangers out but isn't accounts.
+- **Not live yet.** The deployment runs in CI, not on a public address.
 
 ## Sandbox vs Production
 
@@ -698,15 +708,15 @@ Everything here runs against Plaid's Sandbox. Moving to Production would change:
   than Sandbox users. The sync was confirmed against recorded Sandbox responses
   (`user_transactions_dynamic`, decision 44), and its edge cases are tested, but not against a
   real bank.
-- **Webhooks:** development receives them through ngrok. Production needs a stable HTTPS
-  endpoint, ideally behind a load balancer that only accepts Plaid's four published IP addresses.
+- **Webhooks:** the deployment has a stable HTTPS address for them. Production would ideally also
+  accept them only from Plaid's four published IP addresses.
 - **Item lifecycle:** handle `ITEM_LOGIN_REQUIRED` and the other item webhooks by sending the user
   back through Link in update mode, instead of ignoring them.
 - **Secrets:** the access-token key (`ENCRYPTION_KEY`) and API keys come from `.env` files. They'd
   move to a secrets manager, with key rotation.
 - **Volume:** scale was tested by replaying IEEE-CIS and Berka through Kafka (about 750
   transactions a second with 3 consumers), not through Plaid. Production would need its own load
-  test, a Kafka cluster instead of one Redpanda node, and Postgres backups.
+  test, a Kafka cluster instead of one Redpanda node, and Postgres backups kept on another machine.
 - **Data:** access tokens are encrypted; transaction data isn't encrypted beyond the disk. Real
   customer data would need retention rules and access controls.
 - **Explanations:** the faithfulness check would run on every summary before it's saved, with the
@@ -731,7 +741,7 @@ Everything here runs against Plaid's Sandbox. Moving to Production would change:
 | Explanation faithfulness, measured against hand labels | Done |
 | CI: Go, Python and dashboard, against real Postgres and Redpanda | Done |
 | React dashboard: Plaid Link, flagged transactions with their reasons | Done |
-| Oracle Cloud deployment | Not started |
+| Oracle Cloud deployment | Built and tested in CI; not live yet |
 
 Redis was in an early design and was dropped: nothing here is slow enough to need a cache yet.
 

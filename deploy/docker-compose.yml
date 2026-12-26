@@ -1,0 +1,146 @@
+# The live demo: everything on one machine, only Caddy reachable from outside.
+# Settings come from deploy/.env (see .env.example). Guide: docs/deploy.md.
+#
+#   cd deploy && docker compose up -d --build --wait
+#
+# The docker-compose.yml in the repo root is the development one.
+name: ledgersignal
+
+x-defaults: &defaults
+  restart: unless-stopped
+  init: true
+  logging: # Docker keeps logs for ever by default, which would fill the disk
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-ingestion-env: &ingestion-env
+  DATABASE_URL: postgres://ledgersignal:${POSTGRES_PASSWORD:?}@postgres:5432/ledgersignal?sslmode=disable
+  KAFKA_BROKERS: redpanda:9092
+  KAFKA_TOPIC: normalized-transactions
+  PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:?}
+  PLAID_SECRET: ${PLAID_SECRET:?}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?}
+  DASHBOARD_ORIGIN: https://${SITE_DOMAIN:?}
+  # Empty switches webhooks off: see "Try it on a laptop" in docs/deploy.md.
+  PLAID_WEBHOOK_URL: ${PLAID_WEBHOOK_URL-https://${SITE_DOMAIN}/webhooks/plaid}
+
+services:
+  caddy:
+    <<: *defaults
+    build: ../dashboard
+    ports: ["80:80", "443:443"]
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:?}
+      SITE_USER: ${SITE_USER:?}
+      SITE_PASSWORD_HASH: ${SITE_PASSWORD_HASH:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # the certificate: losing it means asking for a new one
+    depends_on:
+      ingestion: { condition: service_healthy }
+      intelligence: { condition: service_healthy }
+
+  ingestion:
+    <<: *defaults
+    build: ../ingestion
+    image: ledgersignal-ingestion
+    environment: *ingestion-env
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+
+  intelligence:
+    <<: *defaults
+    build: ../intelligence
+    environment:
+      DATABASE_URL: postgresql+psycopg2://ledgersignal:${POSTGRES_PASSWORD:?}@postgres:5432/ledgersignal
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_TOPIC: normalized-transactions
+      KAFKA_GROUP_ID: intelligence-service
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY-}
+      CLAUDE_SUMMARY_LEVELS: MEDIUM,HIGH
+      DASHBOARD_ORIGIN: https://${SITE_DOMAIN:?}
+      EXIT_WHEN_CONSUMER_STOPS: "true"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      # Not for its API: once it's healthy, it has created the tables.
+      ingestion: { condition: service_healthy }
+
+  # Runs once and exits. deploy/nightly.sh starts it; `up` leaves it out.
+  demo-day:
+    image: ledgersignal-ingestion # the service's own image, so never older than it
+    pull_policy: never
+    profiles: ["job"]
+    command: ["demo-day"]
+    environment: *ingestion-env
+
+  postgres:
+    <<: *defaults
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ledgersignal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ledgersignal
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ledgersignal -d ledgersignal"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redpanda:
+    <<: *defaults
+    image: docker.redpanda.com/redpandadata/redpanda:v26.2.2
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      # The image's default is developer mode, which acknowledges a message
+      # before it's on disk. The outbox marks an event published on that
+      # acknowledgement, so a power cut could lose it for good.
+      - --unsafe-bypass-fsync=false
+      # The server has swap, for building images. A broker waiting on
+      # swapped-out memory would look dead.
+      - --lock-memory=true
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=0.0.0.0:9092
+      - --advertise-kafka-addr=redpanda:9092
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+      # Off, as in development: each service creates the topics it owns.
+      - --set
+      - redpanda.auto_create_topics_enabled=false
+      # On by default, but they need a paid licence once the trial ends, and they
+      # only balance load between several brokers or cores. This is one of each.
+      - --set
+      - redpanda.partition_autobalancing_mode=node_add
+      - --set
+      - redpanda.core_balancing_continuous=false
+    ulimits: { memlock: -1 }
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  caddy_data:
+  pgdata:
+  redpanda_data:
