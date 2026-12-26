@@ -3,7 +3,7 @@
 # purchases to the demo. Each runs even if the other fails, and the last line
 # says which did.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 echo "--- $(date -u +%FT%TZ)"
 
 failed=()
