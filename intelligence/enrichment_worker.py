@@ -9,7 +9,8 @@ a backlog (for example after an outage, or after rescore cleared summaries):
 
 Rules:
   - HIGH first, then MEDIUM, then LOW; oldest first within a level.
-  - Removed transactions are skipped.
+  - Removed transactions are skipped, and so are levels left out of
+    CLAUDE_SUMMARY_LEVELS (config.py).
   - No database session is open while waiting for Claude.
   - Claude unavailable (outage, or the breaker is open): stop the batch and
     wait. The row keeps its place and loses nothing.
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
+from . import config
 from .claude import make_client
 from .enrichment import EnrichmentInput, Enricher, Outcome
 from .models import RiskSignal, Transaction, is_live
@@ -63,6 +65,7 @@ def awaiting(session: Session):
         .join(Transaction, Transaction.plaid_transaction_id == RiskSignal.plaid_transaction_id)
         .filter(RiskSignal.enriched_at.is_(None))
         .filter(RiskSignal.enrichment_attempts < MAX_ATTEMPTS)
+        .filter(RiskSignal.risk_level.in_(config.CLAUDE_SUMMARY_LEVELS))
         .filter(is_live())
         .order_by(priority, RiskSignal.created_at, RiskSignal.plaid_transaction_id)
     )

@@ -75,3 +75,63 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+
+  # Builds the images and runs the whole deployment, on the kind of processor
+  # the Oracle server has.
+  deploy:
+    name: Deployment
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: deploy
+    env:
+      SITE_PASSWORD: ci-password
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the scripts
+        run: shellcheck ./*.sh
+      - name: Write .env
+        run: |
+          hash=$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$SITE_PASSWORD")
+          cat > .env <<EOF
+          SITE_DOMAIN=localhost
+          SITE_USER=ci
+          SITE_PASSWORD_HASH='$hash'
+          POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          ENCRYPTION_KEY=$(openssl rand -base64 32)
+          PLAID_CLIENT_ID=none
+          PLAID_SECRET=none
+          EOF
+      - name: A .env file never ends up in an image
+        working-directory: .
+        run: |
+          echo "LEAKED=1" | tee ingestion/.env intelligence/.env dashboard/.env > /dev/null
+          (cd deploy && docker compose build)
+          docker run --rm ledgersignal-intelligence sh -c '! find /app -name ".env*" | grep .'
+          rm ingestion/.env intelligence/.env dashboard/.env
+      - name: Start everything
+        run: docker compose up -d --wait --wait-timeout 240
+      - name: Check it from outside
+        # -k: for localhost, Caddy signs its own certificate.
+        run: CURL_OPTS=-k ./smoke-test.sh https://localhost ci
+      - name: Back up and restore
+        run: |
+          ./backup.sh
+          echo yes | ./restore.sh backups/*.dump
+          docker compose up -d --wait --wait-timeout 120
+          CURL_OPTS=-k ./smoke-test.sh https://localhost ci
+      - name: A dead consumer brings the service back, not down
+        # Without Kafka the service exits. With Kafka back, it must recover alone.
+        run: |
+          docker compose stop redpanda
+          docker compose restart intelligence
+          sleep 20
+          docker compose start redpanda
+          for _ in $(seq 30); do
+            CURL_OPTS=-k ./smoke-test.sh https://localhost ci > /dev/null && exit 0
+            sleep 5
+          done
+          echo "it never came back"; exit 1
+      - name: Logs, if something failed
+        if: failure()
+        run: docker compose ps -a && docker compose logs --tail 100

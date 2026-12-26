@@ -36,6 +36,17 @@ export interface LinkResult {
   sync_queued: boolean; // false: linked, but the first sync wasn't queued
 }
 
+// FastAPI explains a refusal as {"detail": "..."}; the Go service in plain text.
+function reason(body: string): string {
+  try {
+    const { detail } = JSON.parse(body);
+    if (typeof detail === "string") return detail;
+  } catch {
+    // not JSON
+  }
+  return body.trim();
+}
+
 async function postJSON<T>(baseURL: string, path: string, body: unknown): Promise<T> {
   const res = await fetch(`${baseURL}${path}`, {
     method: "POST",
@@ -43,7 +54,7 @@ async function postJSON<T>(baseURL: string, path: string, body: unknown): Promis
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    throw new Error(`${path} failed: ${res.status} ${(await res.text()).trim()}`);
+    throw new Error(`${path} failed: ${res.status} ${reason(await res.text())}`);
   }
   return res.json();
 }

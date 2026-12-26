@@ -25,6 +25,7 @@ func (s *Server) Routes() http.Handler {
 		r.Options("/link/token", noContent)
 		r.Options("/link/exchange", noContent)
 	})
+	r.Get("/health", s.HandleHealth)
 	r.Post("/dev/sandbox-link", s.HandleSandboxLink)
 	r.Post("/dev/sandbox-link/custom", s.HandleCustomSandboxLink)
 	r.Post("/dev/sync-transactions", s.HandleSyncTransactions)

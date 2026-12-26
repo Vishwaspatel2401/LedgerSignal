@@ -44,6 +44,10 @@ type Server struct {
 
 	// The one browser origin allowed to call the Link routes (cors.go).
 	DashboardOrigin string
+
+	// Where Plaid sends webhooks for items linked from now on. Empty on a
+	// laptop, which Plaid can't reach.
+	WebhookURL string
 }
 
 // Limits on the webhook endpoint (decision 63).
@@ -157,9 +161,22 @@ func buildTransactionEvent(txn plaid.Transaction, eventType string) (events.Norm
 	}, nil
 }
 
+// HandleHealth says whether the service is up and can reach Postgres. Docker
+// checks it, and starts the intelligence service only once it answers, by
+// when the migrations have run.
+func (s *Server) HandleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.DB.Ping(ctx); err != nil {
+		http.Error(w, "can't reach postgres", http.StatusServiceUnavailable)
+		return
+	}
+	noContent(w, r)
+}
+
 // HandleCreateLinkToken gives the dashboard the token that opens Plaid Link.
 func (s *Server) HandleCreateLinkToken(w http.ResponseWriter, r *http.Request) {
-	linkToken, err := plaidclient.CreateLinkToken(r.Context(), s.Plaid)
+	linkToken, err := plaidclient.CreateLinkToken(r.Context(), s.Plaid, s.WebhookURL)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -184,7 +201,7 @@ func (s *Server) HandleExchangePublicToken(w http.ResponseWriter, r *http.Reques
 // HandleSandboxLink is a dev-only shortcut for the whole Link flow: Plaid's
 // Sandbox makes the public token a customer would have got from Link.
 func (s *Server) HandleSandboxLink(w http.ResponseWriter, r *http.Request) {
-	publicToken, err := plaidclient.CreateSandboxPublicToken(r.Context(), s.Plaid)
+	publicToken, err := plaidclient.CreateSandboxPublicToken(r.Context(), s.Plaid, s.WebhookURL)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -209,7 +226,7 @@ func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "transactions must not be empty", http.StatusBadRequest)
 		return
 	}
-	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(r.Context(), s.Plaid, body.StartingBalance, body.Transactions)
+	publicToken, err := plaidclient.CreateCustomSandboxPublicToken(r.Context(), s.Plaid, body.StartingBalance, body.Transactions, s.WebhookURL)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -217,24 +234,43 @@ func (s *Server) HandleCustomSandboxLink(w http.ResponseWriter, r *http.Request)
 	s.linkItem(w, r, publicToken, "custom_sandbox_shortcut")
 }
 
-// linkItem is the half of linking every route above shares: swap the public
-// token for the access token, store that encrypted, queue the first sync and
-// answer. The access token is never logged and never sent back.
+// linkItem links the item and answers: the half every route above shares.
 func (s *Server) linkItem(w http.ResponseWriter, r *http.Request, publicToken, via string) {
-	ctx := r.Context()
-	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
-	if err != nil {
+	itemID, syncQueued, err := s.Link(r.Context(), publicToken, via)
+	if errors.Is(err, errExchange) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
 	if err != nil {
-		http.Error(w, "encryption failed", http.StatusInternalServerError)
-		return
-	}
-	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
+		log.Printf("link: %v", err)
 		http.Error(w, "failed to store item", http.StatusInternalServerError)
 		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"item_id":     itemID,
+		"status":      "linked",
+		"sync_queued": syncQueued,
+	})
+}
+
+// errExchange means Plaid, not this service, failed to link the item.
+var errExchange = errors.New("exchanging the public token")
+
+// Link swaps a public token for the access token, stores that encrypted and
+// queues the item's first sync. The access token is never logged and never
+// returned. The demo job links its item with this too (internal/demo).
+func (s *Server) Link(ctx context.Context, publicToken, via string) (itemID string, syncQueued bool, err error) {
+	accessToken, itemID, err := plaidclient.ExchangePublicToken(ctx, s.Plaid, publicToken)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: %w", errExchange, err)
+	}
+	encryptedToken, err := crypto.Encrypt([]byte(accessToken))
+	if err != nil {
+		return "", false, fmt.Errorf("encrypting the access token: %w", err)
+	}
+	if err := storage.SaveItem(ctx, s.DB, itemID, encryptedToken); err != nil {
+		return "", false, fmt.Errorf("storing the item: %w", err)
 	}
 	s.Audit.Log(ctx, "item_linked", itemID, map[string]any{"via": via})
 
@@ -243,18 +279,11 @@ func (s *Server) linkItem(w http.ResponseWriter, r *http.Request, publicToken, v
 	// durable queue webhooks use, so it's retried if it fails. The item is
 	// linked either way; if the request can't be recorded, the next webhook
 	// or a manual sync picks it up.
-	syncQueued := true
 	if _, err := s.Syncs.Request(ctx, itemID); err != nil {
 		log.Printf("link: item %s linked but its first sync wasn't queued: %v", itemID, err)
-		syncQueued = false
+		return itemID, false, nil
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"item_id":     itemID,
-		"status":      "linked",
-		"sync_queued": syncQueued,
-	})
+	return itemID, true, nil
 }
 
 // HandleSyncTransactions syncs one item now and answers when it's done: what
@@ -318,7 +347,13 @@ func (s *Server) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		// which check failed would help them. In a flood, only the first few per
 		// minute are written in full (see rejectionAudit).
 		auditCtx, cancelAudit := context.WithTimeout(r.Context(), s.auditTimeout)
-		written := s.rejections.log(auditCtx, map[string]any{"reason": err.Error(), "remote_addr": r.RemoteAddr})
+		written := s.rejections.log(auditCtx, map[string]any{
+			"reason":      err.Error(),
+			"remote_addr": r.RemoteAddr,
+			// Behind the proxy, remote_addr is the proxy. Only the proxy's word
+			// for it: without one, the sender can put anything here.
+			"forwarded_for": r.Header.Get("X-Forwarded-For"),
+		})
 		cancelAudit()
 		if written {
 			log.Printf("rejected webhook: %v", err)

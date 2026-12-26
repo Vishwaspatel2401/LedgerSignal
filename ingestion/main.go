@@ -96,6 +96,10 @@ func main() {
 	// Where the dashboard runs, so its page can use Plaid Link (cors.go).
 	srv.DashboardOrigin = cmp.Or(os.Getenv("DASHBOARD_ORIGIN"), api.DefaultDashboardOrigin)
 
+	// Plaid sends an item's webhooks to the URL it was linked with. Unset on a
+	// laptop; the deployment sets it to its own address (deploy/).
+	srv.WebhookURL = os.Getenv("PLAID_WEBHOOK_URL")
+
 	// PORT is optional (default 8080), so a second copy can run next to the
 	// usual one, e.g. for a failure drill.
 	addr := ":" + cmp.Or(os.Getenv("PORT"), "8080")

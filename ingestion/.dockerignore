@@ -1,0 +1,6 @@
+# Secrets must never end up in an image.
+.env*
+**/testdata
+**/*_test.go
+scripts
+.DS_Store

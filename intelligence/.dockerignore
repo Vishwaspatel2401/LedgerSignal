@@ -1,0 +1,7 @@
+# Secrets must never end up in an image.
+.env*
+venv
+**/__pycache__
+tests
+eval
+.DS_Store

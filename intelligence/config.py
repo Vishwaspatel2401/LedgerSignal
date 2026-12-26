@@ -30,6 +30,15 @@ KAFKA_DLQ_REPLAY_GROUP_ID = os.environ.get("KAFKA_DLQ_REPLAY_GROUP_ID", "intelli
 # a summary.
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 
+# Which risk levels get a Claude summary. All of them by default; the live demo
+# leaves out LOW, which is most transactions and has nothing to explain.
+CLAUDE_SUMMARY_LEVELS = os.environ.get("CLAUDE_SUMMARY_LEVELS", "LOW,MEDIUM,HIGH").replace(" ", "").split(",")
+
+# Stop the whole service if the Kafka consumer stops. For Docker Compose, which
+# restarts a container that exited but not one that's only unhealthy. Off by
+# default, so on a laptop the API stays up to show what went wrong.
+EXIT_WHEN_CONSUMER_STOPS = os.environ.get("EXIT_WHEN_CONSUMER_STOPS") == "true"
+
 # Where the dashboard runs: the one browser origin allowed to call the API.
 # The Go service reads the same variable for its Link routes.
 DASHBOARD_ORIGIN = os.environ.get("DASHBOARD_ORIGIN", "http://localhost:5173")

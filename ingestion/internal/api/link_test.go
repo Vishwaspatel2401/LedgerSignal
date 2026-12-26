@@ -193,3 +193,20 @@ func TestLinkRoutesAllowOnlyTheDashboardOrigin(t *testing.T) {
 		t.Fatalf("the webhook route allowed a browser origin: %q", got)
 	}
 }
+
+// The deployment waits for this before it starts the intelligence service.
+func TestHealthNeedsPostgres(t *testing.T) {
+	s := newLinkServer(t)
+	check := func() int {
+		rec := httptest.NewRecorder()
+		s.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		return rec.Code
+	}
+	if got := check(); got != http.StatusNoContent {
+		t.Errorf("with Postgres: %d, want 204", got)
+	}
+	s.DB.Close()
+	if got := check(); got != http.StatusServiceUnavailable {
+		t.Errorf("without Postgres: %d, want 503", got)
+	}
+}
